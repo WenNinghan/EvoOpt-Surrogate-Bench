@@ -309,11 +309,32 @@ def test_sa_nsga2_budget_and_bromate_compliance():
     assert hv > 0.03
 
 
+def test_shifted_rotated_zdt1_interior_nonseparable_geometry():
+    prob = eo.ShiftedRotatedZDT1(dim=8, center=0.35, rotation_seed=2026)
+    # Orthogonal rotation matrix Q^T Q == I
+    np.testing.assert_allclose(prob.rotation.T @ prob.rotation, np.eye(7), atol=1e-12)
+    # Interior Pareto point x_2..x_8 = 0.35 achieves g = 1, f2 = 1 - sqrt(f1)
+    x_int = np.array([0.25, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35])
+    f_int, g_int = prob.evaluate(x_int)
+    np.testing.assert_allclose(f_int, [0.25, 0.50], atol=1e-12)
+    assert g_int.shape == (0,)
+    # Boundary clipping to x_2..x_8 = 0 must strictly penalize f2 (g > 4)
+    x_zero = np.zeros(8)
+    x_zero[0] = 0.25
+    f_zero, _ = prob.evaluate(x_zero)
+    assert f_zero[1] > 2.0
+
+
 def test_held_out_benchmark_protocol_and_archived_fronts():
     path = Path(__file__).resolve().parents[1] / "results" / "small_budget_tuning.json"
     report = json.loads(path.read_text(encoding="utf-8"))
     assert set(report["test_seeds"]).isdisjoint(report["tuning_seeds"])
-    problems = {"aop_ozonation": eo.AOPOzonationKineticsMOO(), "zdt1": eo.ZDT1(dim=8), "zdt3": eo.ZDT3(dim=8)}
+    problems = {
+        "aop_ozonation": eo.AOPOzonationKineticsMOO(),
+        "zdt1": eo.ZDT1(dim=8),
+        "zdt3": eo.ZDT3(dim=8),
+        "shifted_rotated_zdt1": eo.ShiftedRotatedZDT1(dim=8),
+    }
     fronts = {k: prob.pareto_front(n_points=250) for k, prob in problems.items()}
     for problem_name, selections in report["selections"].items():
         for alg, selection in selections.items():

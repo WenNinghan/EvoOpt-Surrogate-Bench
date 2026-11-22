@@ -12,7 +12,7 @@ from threadpoolctl import threadpool_limits
 
 
 BUDGET = 220
-PROBLEMS = ("aop_ozonation", "zdt1", "zdt3")
+PROBLEMS = ("aop_ozonation", "zdt1", "zdt3", "shifted_rotated_zdt1")
 BASELINES = ("NSGA-II", "MOEA/D")
 TUNING_SEEDS = tuple(range(100, 108))
 TEST_SEEDS = tuple(range(1000, 1020))
@@ -97,10 +97,31 @@ def main():
     parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
     args = parser.parse_args()
     grid = {a: candidates(a) for a in BASELINES}
-    tuning_jobs = [(p, a, cfg, seed) for p in PROBLEMS for a in BASELINES for cfg in grid[a] for seed in TUNING_SEEDS]
+    root = ROOT / "results"
+    root.mkdir(exist_ok=True)
+    path = root / "small_budget_tuning.json"
+    prior_tuning = {}
+    prior_test = {}
+    if path.exists():
+        old_data = json.loads(path.read_text(encoding="utf-8"))
+        for r in old_data.get("tuning_runs", []):
+            prior_tuning[(r["problem"], r["algorithm"], json.dumps(r["parameters"], sort_keys=True), r["seed"])] = r
+        for r in old_data.get("test_runs", []):
+            prior_test[(r["problem"], r["algorithm"], json.dumps(r["parameters"], sort_keys=True), r["seed"])] = r
+
+    all_tuning_specs = [
+        (p, a, cfg, seed) for p in PROBLEMS for a in BASELINES for cfg in grid[a] for seed in TUNING_SEEDS
+    ]
+    missing_tuning = [
+        sp for sp in all_tuning_specs
+        if (sp[0], sp[1], json.dumps(sp[2], sort_keys=True), sp[3]) not in prior_tuning
+    ]
     selections = {}
     with ProcessPoolExecutor(max_workers=args.workers, initializer=limit_threads) as pool:
-        tuning = list(pool.map(run, tuning_jobs, chunksize=4))
+        if missing_tuning:
+            for r in pool.map(run, missing_tuning, chunksize=4):
+                prior_tuning[(r["problem"], r["algorithm"], json.dumps(r["parameters"], sort_keys=True), r["seed"])] = r
+        tuning = [prior_tuning[(sp[0], sp[1], json.dumps(sp[2], sort_keys=True), sp[3])] for sp in all_tuning_specs]
         for problem in PROBLEMS:
             selections[problem] = {}
             for algorithm in BASELINES:
@@ -119,7 +140,14 @@ def main():
                     labels.extend([label] * len(TEST_SEEDS))
             test_jobs.extend((problem, "SA-NSGA-II", SA_CONFIG, seed) for seed in TEST_SEEDS)
             labels.extend(["fixed"] * len(TEST_SEEDS))
-        test = list(pool.map(run, test_jobs, chunksize=1))
+        missing_test = [
+            jb for jb in test_jobs
+            if (jb[0], jb[1], json.dumps(jb[2], sort_keys=True), jb[3]) not in prior_test
+        ]
+        if missing_test:
+            for r in pool.map(run, missing_test, chunksize=1):
+                prior_test[(r["problem"], r["algorithm"], json.dumps(r["parameters"], sort_keys=True), r["seed"])] = r
+        test = [prior_test[(jb[0], jb[1], json.dumps(jb[2], sort_keys=True), jb[3])] for jb in test_jobs]
 
     for row, label in zip(test, labels):
         row["configuration"] = label

@@ -765,36 +765,75 @@ def plot_constraint_handling_ablation(
 
 
 def plot_small_budget(assets_dir: Path, report: dict) -> None:
-    """Draw all paired test runs. Lines connect baseline settings for one seed."""
-    fig, axes = plt.subplots(1, 3, figsize=(11.5, 4.1), layout="constrained")
-    settings = [("NSGA-II", "default"), ("NSGA-II", "tuned"),
-                ("MOEA/D", "default"), ("MOEA/D", "tuned"), ("SA-NSGA-II", "fixed")]
-    names = {"aop_ozonation": "Simulated water treatment", "zdt1": "ZDT1", "zdt3": "ZDT3"}
+    """Draw all paired test runs across 4 benchmarks (including Shifted & Rotated Interior ZDT1)."""
+    all_names = [
+        ("aop_ozonation", "(a) Simulated Water Treatment"),
+        ("zdt1", "(b) ZDT1 (8-D, Boundary)"),
+        ("zdt3", "(c) ZDT3 (8-D, Disconnected)"),
+        ("shifted_rotated_zdt1", "(d) Shifted-Rotated ZDT1 (Interior)"),
+    ]
+    present = [(p, t) for p, t in all_names if any(r["problem"] == p for r in report["test_runs"])]
+    fig, axes = plt.subplots(1, len(present), figsize=(4.05 * len(present), 4.45), constrained_layout=True)
+    if len(present) == 1:
+        axes = [axes]
+    settings = [
+        ("NSGA-II", "default"),
+        ("NSGA-II", "tuned"),
+        ("MOEA/D", "default"),
+        ("MOEA/D", "tuned"),
+        ("SA-NSGA-II", "fixed"),
+    ]
     seeds = report["test_seeds"]
     jitter = np.linspace(-0.11, 0.11, len(seeds))
-    for ax, (problem, title) in zip(axes, names.items()):
+    for idx, (ax, (problem, title)) in enumerate(zip(axes, present)):
+        _style_categorical_axes(ax)
         subset = [r for r in report["test_runs"] if r["problem"] == problem]
         previous = None
         for i, (algorithm, label) in enumerate(settings):
-            values = {r["seed"]: r["hv_ratio_pct"] for r in subset
-                      if r["algorithm"] == algorithm and r["configuration"] == label}
+            values = {
+                r["seed"]: r["hv_ratio_pct"]
+                for r in subset
+                if r["algorithm"] == algorithm and r["configuration"] == label
+            }
             y = np.array([values[s] for s in seeds])
             color = PALETTE[algorithm]
             if label == "tuned":
-                ax.plot([i - 1 + jitter, i + jitter], [previous, y],
-                        color=color, alpha=0.22, linewidth=0.7)
-            ax.scatter(i + jitter, y, s=12, color=color, alpha=0.48, zorder=3)
-            ax.scatter(i, y.mean(), s=58, marker="D", color=color,
-                       edgecolor="white", linewidth=0.8, zorder=4)
+                ax.plot(
+                    [i - 1 + jitter, i + jitter],
+                    [previous, y],
+                    color=color,
+                    alpha=0.24,
+                    linewidth=0.75,
+                )
+            ax.scatter(i + jitter, y, s=15, color=color, alpha=0.52, zorder=3)
+            ax.scatter(
+                i,
+                y.mean(),
+                s=64,
+                marker="D",
+                color=color,
+                edgecolor="#111111",
+                linewidth=0.85,
+                zorder=4,
+            )
             previous = y
-        ax.axhline(100, color="#555555", linewidth=0.9, linestyle="--")
-        ax.set_xticks(range(5), ["NSGA-II\ndefault", "NSGA-II\ntuned", "MOEA/D\ndefault",
-                                 "MOEA/D\ntuned", "SA\nfixed"], fontsize=7.9)
-        ax.set_title(title)
-        ax.set_ylabel("Hypervolume / reference (%)")
-        ax.set_xlim(-0.4, 4.4)
+        ax.axhline(100, color="#334155", linewidth=1.0, linestyle="--")
+        ax.set_xticks(
+            range(5),
+            ["NSGA-II\ndefault", "NSGA-II\ntuned", "MOEA/D\ndefault", "MOEA/D\ntuned", "SA\nfixed"],
+            fontsize=8.1,
+        )
+        ax.set_title(title, pad=7)
+        if idx == 0:
+            ax.set_ylabel("Hypervolume / Reference (%)")
+        ax.set_xlim(-0.45, 4.45)
         ax.grid(axis="x", visible=False)
-    fig.suptitle("220 true evaluations per run · 20 held-out seeds · diamonds show means")
+    fig.suptitle(
+        "Held-Out Small-Budget Comparison ($220$ True Evaluations $\\times$ $20$ Seeds; Diamonds Show Means)",
+        fontsize=12.4,
+        fontweight="bold",
+    )
+    _finalize_journal_figure(fig)
     fig.savefig(assets_dir / "small_budget_tuning.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
 

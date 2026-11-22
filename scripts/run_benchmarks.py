@@ -154,6 +154,8 @@ def _build_moo_problem(prob_key: str) -> eo.MultiObjectiveProblem:
         return eo.ZDT1(dim=8)
     if prob_key == "zdt3":
         return eo.ZDT3(dim=8)
+    if prob_key == "shifted_rotated_zdt1":
+        return eo.ShiftedRotatedZDT1(dim=8, center=0.35, rotation_seed=2026)
     if prob_key == "aop_ozonation":
         return eo.AOPOzonationKineticsMOO()
     raise ValueError(f"Unknown MOO problem: {prob_key}")

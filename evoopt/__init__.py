@@ -20,6 +20,7 @@ from evoopt.problems import (
     ZDT1,
     ZDT2,
     ZDT3,
+    ShiftedRotatedZDT1,
     OSY,
     get_problem,
 )
@@ -75,6 +76,7 @@ __all__ = [
     "ZDT1",
     "ZDT2",
     "ZDT3",
+    "ShiftedRotatedZDT1",
     "OSY",
     "get_problem",
     "compute_cv",

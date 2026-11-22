@@ -787,6 +787,50 @@ class OSY(MultiObjectiveProblem):
         return pf[sel]
 
 
+class ShiftedRotatedZDT1(MultiObjectiveProblem):
+    """Non-Axis-Aligned Bi-Objective Benchmark with Interior, Orthogonally Rotated Pareto Set.
+
+    Unlike standard ZDT1/ZDT3 (whose Pareto set lies on the lower box boundary x_2 = ... = x_D = 0),
+    the Pareto-optimal manifold here lies strictly in the box interior x_2* = ... = x_D* = center
+    (default 0.35), coupled non-separably across coordinates via a deterministic orthogonal matrix Q:
+        z = Q @ (x_{2:D} - center),   g(x) = 1 + 9 * mean(|z_j|).
+    Lower-bound clipping to 0 yields g > 4.0 and provides zero boundary-projection shortcut.
+    """
+
+    def __init__(self, dim: int = 8, center: float = 0.35, rotation_seed: int = 2026) -> None:
+        super().__init__(
+            name="ShiftedRotatedZDT1",
+            dim=dim,
+            n_obj=2,
+            n_constraints=0,
+            lb=np.zeros(dim),
+            ub=np.ones(dim),
+            ref_point=np.array([1.1, 1.1]),
+        )
+        self.center = float(center)
+        rng = np.random.default_rng(rotation_seed)
+        raw = rng.standard_normal((dim - 1, dim - 1))
+        q_mat, r_mat = np.linalg.qr(raw)
+        diag_sign = np.where(np.diag(r_mat) >= 0.0, 1.0, -1.0)
+        self.rotation = q_mat * diag_sign[None, :]
+
+    def _evaluate_batch(self, X: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        f1 = X[:, 0]
+        shifted = X[:, 1:] - self.center
+        rotated = shifted @ self.rotation.T
+        g = 1.0 + 9.0 * np.mean(np.abs(rotated), axis=1)
+        h = 1.0 - np.sqrt(np.clip(f1 / g, 0.0, None))
+        f2 = g * h
+        F = np.column_stack([f1, f2])
+        G = np.zeros((len(X), 0), dtype=np.float64)
+        return F, G
+
+    def pareto_front(self, n_points: int = 200) -> np.ndarray:
+        f1 = np.linspace(0.0, 1.0, n_points)
+        f2 = 1.0 - np.sqrt(f1)
+        return np.column_stack([f1, f2])
+
+
 def get_problem(name: str):
     """Factory function for retrieving single- or multi-objective benchmark problems."""
     key = name.strip().lower().replace("-", "_").replace(" ", "_")
@@ -806,6 +850,7 @@ def get_problem(name: str):
         "zdt1": ZDT1,
         "zdt2": ZDT2,
         "zdt3": ZDT3,
+        "shifted_rotated_zdt1": ShiftedRotatedZDT1,
         "osy": OSY,
     }
     if key not in mapping:
