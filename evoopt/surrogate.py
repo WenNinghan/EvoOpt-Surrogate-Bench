@@ -775,6 +775,8 @@ class SurrogateAssistedNSGA2:
         infill_per_iter: int = 10,
         inner_pop_size: int = 56,
         inner_max_evals: int = 896,
+        kappa_scale: float = 1.0,
+        beta_g_scale: float = 1.0,
         seed: Optional[int] = None,
     ) -> None:
         self.max_evals = int(max_evals)
@@ -783,6 +785,8 @@ class SurrogateAssistedNSGA2:
         self.infill_per_iter = int(max(1, infill_per_iter))
         self.inner_pop_size = int(inner_pop_size)
         self.inner_max_evals = int(inner_max_evals)
+        self.kappa_scale = float(kappa_scale)
+        self.beta_g_scale = float(beta_g_scale)
         self.seed = seed
 
     def _build_surrogate(self, lb: np.ndarray, ub: np.ndarray, seed: int):
@@ -894,8 +898,8 @@ class SurrogateAssistedNSGA2:
             surrogate = self._build_surrogate(lb, ub, seed=base_seed + step * 11)
             surrogate.fit(X_arch, Y_arch)
 
-            kappa = 1.2 * ((1.0 - progress) ** 1.2) + 0.10
-            beta_g = -0.15 * (1.0 - progress) + 0.05 * progress
+            kappa = self.kappa_scale * (1.2 * ((1.0 - progress) ** 1.2) + 0.10)
+            beta_g = self.beta_g_scale * (-0.15 * (1.0 - progress) + 0.05 * progress)
 
             surr_prob = _SurrogateMOOProblem(
                 problem, surrogate, kappa=kappa, beta_g=beta_g

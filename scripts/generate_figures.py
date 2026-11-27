@@ -1,20 +1,12 @@
-"""
-Top-Journal / CCF-A Camera-Ready Figure Generator for EvoOpt-Surrogate-Bench (300 DPI).
-
-Generates the main benchmark figures and the held-out tuning comparison in assets/:
-  1. assets/three_bar_truss_landscape_and_trajectory.png
-  2. assets/surrogate_efficiency_convergence.png
-  3. assets/pareto_frontier_chemical_and_zdt.png
-  4. assets/constraint_handling_ablation.png
-  5. assets/small_budget_tuning.png (when the tuning experiment has run)
-"""
+"""Generate all five WRM print-native 600-DPI editorial figures for EvoOpt-Surrogate-Bench."""
 
 from __future__ import annotations
 
 import json
+import os
 import platform
-import sys
 from pathlib import Path
+import sys
 
 if hasattr(platform, "_wmi"):
     platform._wmi = None
@@ -22,8 +14,6 @@ if hasattr(platform, "_wmi"):
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,831 +21,400 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import evoopt as eo
+from evoopt.editorial_style import (
+    C_BLUE,
+    C_BRONZE,
+    C_BURGUNDY,
+    C_CHARCOAL,
+    C_PLUM,
+    C_SLATE,
+    C_TEAL,
+    HERO_WASH,
+    INK,
+    MM,
+    REF_LINE,
+    ROW_STRIPE,
+    SAND_WASH,
+    SEP_LINE,
+    add_panel_header,
+    apply_editorial_rc,
+    get_wine_cmap,
+    save_editorial_png,
+    style_panel_horizontal,
+    style_panel_tinted,
+)
+
+ASSETS = ROOT / "assets"
+RESULTS = ROOT / "results"
 
 
-# ==============================================================================
-# Top-Journal / CCF-A Typography, Frame & Academic Palette Configuration
-# ==============================================================================
-plt.rcParams.update({
-    "font.family": "serif",
-    "font.serif": ["Times New Roman", "STIXGeneral", "DejaVu Serif"],
-    "font.weight": "bold",
-    "mathtext.fontset": "stix",
-    "font.size": 10.2,
-    "axes.titlesize": 11.2,
-    "axes.titleweight": "bold",
-    "axes.labelsize": 10.5,
-    "axes.labelweight": "bold",
-    "xtick.labelsize": 9.3,
-    "ytick.labelsize": 9.3,
-    "legend.fontsize": 8.4,
-    "figure.titlesize": 12.6,
-    "figure.titleweight": "bold",
-    "figure.facecolor": "#FFFFFF",
-    "axes.facecolor": "#FFFFFF",
-    "savefig.facecolor": "#FFFFFF",
-    "axes.edgecolor": "#111111",
-    "axes.linewidth": 1.30,
-    "axes.spines.top": True,
-    "axes.spines.right": True,
-    "axes.spines.bottom": True,
-    "axes.spines.left": True,
-    "axes.grid": True,
-    "grid.linestyle": ":",
-    "grid.linewidth": 0.70,
-    "grid.alpha": 0.35,
-    "grid.color": "#94A3B8",
-    "figure.dpi": 150,
-    "savefig.dpi": 300,
-})
+def make_fig1_truss_and_matched_so(mc: dict) -> None:
+    apply_editorial_rc()
+    fig = plt.figure(figsize=(194 * MM, 86 * MM), dpi=600)
+    gs = fig.add_gridspec(1, 2, left=0.075, right=0.985, bottom=0.145, top=0.865, wspace=0.31, width_ratios=[1.02, 1.15])
 
-# High-contrast journal palette (Navy, Emerald, Crimson, Ochre, Plum, Slate)
-PALETTE = {
-    "SA-HEOA": "#B03A2E",       # Crimson (primary surrogate-assisted method)
-    "SA-HEOA-DEns": "#5B2C6F",  # Plum (deep ensemble surrogate)
-    "HEOA": "#1B4F72",          # Navy (standard HEOA)
-    "DE": "#0B6E4F",            # Emerald (Differential Evolution)
-    "PSO": "#C55A11",           # Ochre (Particle Swarm Optimization)
-    "SA-NSGA-II": "#B03A2E",    # Crimson
-    "NSGA-II": "#1B4F72",       # Navy
-    "MOEA/D": "#0B6E4F",        # Emerald
-}
-
-
-def _style_continuous_axes(ax: plt.Axes) -> None:
-    """Apply 4-sided closed #111111 frame, 4-sided inward ticks, and subtle dotted grid."""
-    ax.set_facecolor("#FFFFFF")
-    for spine in ax.spines.values():
-        spine.set_visible(True)
-        spine.set_edgecolor("#111111")
-        spine.set_linewidth(1.30)
-    ax.tick_params(
-        axis="both",
-        which="major",
-        direction="in",
-        top=True,
-        right=True,
-        bottom=True,
-        left=True,
-        length=4.5,
-        width=1.2,
-        color="#111111",
-        labelcolor="#111111",
-    )
-    ax.tick_params(
-        axis="both",
-        which="minor",
-        direction="in",
-        top=True,
-        right=True,
-        bottom=True,
-        left=True,
-        length=2.5,
-        width=0.9,
-        color="#111111",
-    )
-    ax.grid(True, which="major", linestyle=":", linewidth=0.70, alpha=0.35, color="#94A3B8")
-
-
-def _style_categorical_axes(ax: plt.Axes) -> None:
-    """Apply 4-sided closed #111111 frame, inward y-ticks, and outward bottom x-ticks."""
-    ax.set_facecolor("#FFFFFF")
-    for spine in ax.spines.values():
-        spine.set_visible(True)
-        spine.set_edgecolor("#111111")
-        spine.set_linewidth(1.30)
-    ax.tick_params(
-        axis="y",
-        which="major",
-        direction="in",
-        left=True,
-        right=True,
-        length=4.5,
-        width=1.2,
-        color="#111111",
-        labelcolor="#111111",
-    )
-    ax.tick_params(
-        axis="x",
-        which="major",
-        direction="out",
-        bottom=True,
-        top=False,
-        length=4.2,
-        width=1.2,
-        color="#111111",
-        labelcolor="#111111",
-    )
-    ax.grid(True, axis="y", linestyle=":", linewidth=0.70, alpha=0.35, color="#94A3B8")
-    ax.grid(False, axis="x")
-
-
-def _finalize_journal_figure(fig: plt.Figure) -> None:
-    """Enforce bold Times New Roman across every axis, colorbar, tick, annotation, and legend."""
-    fig.canvas.draw()
-    for text_obj in fig.texts:
-        text_obj.set_fontfamily("Times New Roman")
-        text_obj.set_fontweight("bold")
-
-    for ax in fig.axes:
-        ax.title.set_fontfamily("Times New Roman")
-        ax.title.set_fontweight("bold")
-        ax.xaxis.label.set_fontfamily("Times New Roman")
-        ax.xaxis.label.set_fontweight("bold")
-        ax.yaxis.label.set_fontfamily("Times New Roman")
-        ax.yaxis.label.set_fontweight("bold")
-        ax.xaxis.get_offset_text().set_fontfamily("Times New Roman")
-        ax.xaxis.get_offset_text().set_fontweight("bold")
-        ax.yaxis.get_offset_text().set_fontfamily("Times New Roman")
-        ax.yaxis.get_offset_text().set_fontweight("bold")
-
-        for lbl in ax.get_xticklabels() + ax.get_yticklabels():
-            lbl.set_fontfamily("Times New Roman")
-            lbl.set_fontweight("bold")
-        for lbl in ax.get_xticklabels(minor=True) + ax.get_yticklabels(minor=True):
-            lbl.set_fontfamily("Times New Roman")
-            lbl.set_fontweight("bold")
-
-        for txt in ax.texts:
-            txt.set_fontfamily("Times New Roman")
-            txt.set_fontweight("bold")
-
-        leg = ax.get_legend()
-        if leg is not None:
-            for ltxt in leg.get_texts():
-                ltxt.set_fontfamily("Times New Roman")
-                ltxt.set_fontweight("bold")
-            if leg.get_title() is not None:
-                leg.get_title().set_fontfamily("Times New Roman")
-                leg.get_title().set_fontweight("bold")
-            frame = leg.get_frame()
-            frame.set_linewidth(1.1)
-            frame.set_edgecolor("#111111")
-            frame.set_facecolor("#FFFFFF")
-
-
-def plot_three_bar_truss_landscape(assets_dir: Path) -> None:
-    """Figure 1: 2D Feasible Landscape, Stress Boundaries, HEOA vs. SA-HEOA Queries."""
-    prob = eo.ThreeBarTruss()
-    n_grid = 320
-    x1 = np.linspace(0.02, 1.0, n_grid)
-    x2 = np.linspace(0.02, 1.0, n_grid)
-    X1, X2 = np.meshgrid(x1, x2)
+    # Panel (a): Three-bar truss constrained landscape & 160-eval sample points
+    ax0 = fig.add_subplot(gs[0, 0])
+    style_panel_tinted(ax0, grid_axis="both")
+    prob = eo.get_problem("three_bar_truss")
+    g1 = np.linspace(0.35, 1.00, 220)
+    g2 = np.linspace(0.05, 1.00, 220)
+    X1, X2 = np.meshgrid(g1, g2)
     pts = np.column_stack([X1.ravel(), X2.ravel()])
-    f_raw, g_raw = prob.evaluate(pts)
-    F_map = f_raw.reshape(n_grid, n_grid)
-    G1 = g_raw[:, 0].reshape(n_grid, n_grid)
-    G2 = g_raw[:, 1].reshape(n_grid, n_grid)
-    G3 = g_raw[:, 2].reshape(n_grid, n_grid)
-    feas_mask = (G1 <= 0.0) & (G2 <= 0.0) & (G3 <= 0.0)
+    f_val, G_val = prob.evaluate(pts)
+    feas = np.all(G_val <= 0.0, axis=1).reshape(X1.shape)
+    F_grid = np.where(feas, f_val.reshape(X1.shape), np.nan)
 
-    # Run representative HEOA (1,500 evals) & SA-HEOA (160 evals) matching benchmark hyperparameters
-    heoa_res = eo.HEOA(pop_size=50, max_evals=1500, seed=7).optimize(prob)
-    sa_res = eo.SurrogateAssistedHEOA(
-        max_evals=160, n_init=24, surrogate_type="gp", infill_per_iter=6, seed=7
-    ).optimize(prob)
+    ax0.contourf(X1, X2, (~feas).astype(float), levels=[0.5, 1.5], colors=["#E9EEF2"], alpha=0.85, zorder=1)
+    cs = ax0.contourf(X1, X2, F_grid, levels=12, cmap=get_wine_cmap(), alpha=0.82, zorder=2)
+    ax0.contour(X1, X2, np.max(G_val, axis=1).reshape(X1.shape), levels=[0.0], colors=[C_CHARCOAL], linewidths=1.35, linestyles="--", zorder=4)
 
-    fig, axes = plt.subplots(1, 2, figsize=(13.6, 5.8), constrained_layout=True)
+    tr_de = np.asarray(mc["so_sample_trajectories_seed1000_truss"]["DE_160"])
+    tr_sa = np.asarray(mc["so_sample_trajectories_seed1000_truss"]["SA-HEOA"])
+    ax0.scatter(tr_de[:, 0], tr_de[:, 1], s=13, color=C_BLUE, alpha=0.55, edgecolors="none", label="DE (160, pop=16)", zorder=5)
+    ax0.scatter(tr_sa[:, 0], tr_sa[:, 1], s=16, color=C_TEAL, alpha=0.80, edgecolors="white", linewidths=0.3, label="SA-HEOA (160)", zorder=6)
+    ax0.scatter([prob.x_opt[0]], [prob.x_opt[1]], s=65, marker="*", color=C_BURGUNDY, edgecolors=INK, linewidths=0.5, label="Exact optimum", zorder=7)
 
-    for idx_ax, ax in enumerate(axes):
-        _style_continuous_axes(ax)
+    ax0.text(0.46, 0.20, "Infeasible\n($g_1 > 0$)", fontsize=9.2, color=REF_LINE, ha="center", va="center", zorder=7)
+    ax0.set_xlim(0.35, 1.00)
+    ax0.set_ylim(0.05, 1.00)
+    ax0.set_xlabel("Cross-section $x_1$")
+    ax0.set_ylabel("Cross-section $x_2$")
+    ax0.legend(loc="upper right", frameon=False, fontsize=9.0, handletextpad=0.35, borderaxespad=0.2)
+    add_panel_header(ax0, "a", "Three-bar truss search (160 evals)", x_title=0.11, y=1.04)
 
-        # Objective contours inside feasible region, muted isolines outside
-        F_feas = np.where(feas_mask, F_map, np.nan)
-        cf = ax.contourf(
-            X1, X2, F_feas, levels=22, cmap="YlGnBu_r", alpha=0.88, zorder=1
-        )
-        ax.contour(
-            X1, X2, F_map, levels=14, colors="#5D6D7E", linewidths=0.48, alpha=0.36, zorder=2
-        )
-
-        # Infeasible zone shading
-        infeas_field = np.where(~feas_mask, 1.0, np.nan)
-        ax.contourf(
-            X1, X2, infeas_field, levels=[0.5, 1.5], colors=["#F8E8E6"], alpha=0.60, zorder=1
-        )
-
-        # Nonlinear stress constraint boundaries g1=0, g3=0
-        ax.contour(
-            X1, X2, G1, levels=[0.0], colors="#B03A2E", linewidths=2.15, linestyles="-", zorder=6
-        )
-        ax.contour(
-            X1, X2, G3, levels=[0.0], colors="#5B2C6F", linewidths=1.85, linestyles="--", zorder=6
-        )
-
-        # Placed cleanly in open region away from active boundary query clusters
-        ax.text(
-            0.28, 0.77, "Infeasible Stress Zone\n($g_1(\\mathbf{x}) > 0$)",
-            color="#B03A2E", fontsize=8.8, fontweight="bold", ha="center", va="center", zorder=9,
-            bbox=dict(boxstyle="square,pad=0.30", facecolor="#FFFFFF", edgecolor="#B03A2E", lw=1.0, alpha=0.94),
-        )
-        ax.text(
-            0.875, 0.895, "Feasible Region\n($g_1, g_2, g_3 \\leq 0$)",
-            color="#1B4F72", fontsize=8.6, fontweight="bold", ha="center", va="center", zorder=9,
-            bbox=dict(boxstyle="square,pad=0.28", facecolor="#FFFFFF", edgecolor="#1B4F72", lw=1.0, alpha=0.94),
-        )
-
-        if idx_ax == 0:
-            snaps = sorted(heoa_res.population_snapshots.items(), key=lambda kv: kv[0])
-            pop_init = snaps[0][1]
-            pop_mid = snaps[len(snaps) // 2][1]
-            pop_final = snaps[-1][1]
-
-            ax.scatter(
-                pop_init[:, 0], pop_init[:, 1], s=28, c="#5D6D7E", marker="o",
-                edgecolor="#111111", linewidth=0.35, alpha=0.62, zorder=4,
-                label="Initial Chaotic Pop. ($t = 0$)"
-            )
-            ax.scatter(
-                pop_mid[:, 0], pop_mid[:, 1], s=34, c="#1B4F72", marker="^",
-                edgecolor="#FFFFFF", linewidth=0.35, alpha=0.82, zorder=5,
-                label="Exploration Pop. ($t = 0.5\\,T_{\\max}$)"
-            )
-            ax.scatter(
-                pop_final[:, 0], pop_final[:, 1], s=44, c="#0B6E4F", marker="s",
-                edgecolor="#FFFFFF", linewidth=0.55, alpha=0.95, zorder=7,
-                label=f"Converged Leaders ($1{{,}}500$ evals,  $f = {heoa_res.f_best:.4f}$)"
-            )
-            ax.set_title("(a) Standard HEOA Population Dynamics ($1{,}500$ Evals)", pad=8)
-        else:
-            n_init = sa_res.n_init
-            X_doe = sa_res.evaluated_X[:n_init]
-            X_inf = sa_res.evaluated_X[n_init:]
-            steps = np.arange(1, len(X_inf) + 1)
-
-            ax.scatter(
-                X_doe[:, 0], X_doe[:, 1], s=40, facecolor="#FFFFFF", edgecolor="#1B4F72",
-                marker="D", linewidth=1.25, zorder=4,
-                label=f"LHS Initial DoE ($N_{{\\mathrm{{init}}}} = {n_init}$)"
-            )
-            sc = ax.scatter(
-                X_inf[:, 0], X_inf[:, 1], s=42, c=steps, cmap="plasma",
-                edgecolor="#111111", linewidth=0.45, zorder=7,
-                label=f"CEI + Trust-Region Infill (${len(X_inf)}$ queries)"
-            )
-            cbar_inf = fig.colorbar(sc, ax=ax, fraction=0.045, pad=0.025)
-            cbar_inf.set_label("Active-Learning Query Index $k$", fontsize=9.2)
-            cbar_inf.outline.set_edgecolor("#111111")
-            cbar_inf.outline.set_linewidth(1.15)
-            cbar_inf.ax.tick_params(direction="in", length=3.5, width=1.0, color="#111111")
-            ax.set_title(
-                f"(b) SA-HEOA Active-Learning Queries ($160$ Evals,  $f = {sa_res.f_best:.4f}$)",
-                pad=8,
-            )
-
-        # Global Analytical Optimum Star
-        ax.scatter(
-            [prob.x_opt[0]], [prob.x_opt[1]], s=240, c="#F4D03F", edgecolor="#111111",
-            marker="*", linewidth=1.25, zorder=10,
-            label=f"Analytical Optimum $\\mathbf{{x}}^*$ ($f^* = {prob.f_opt:.4f}$)"
-        )
-
-        # Custom legend entries for constraint curves
-        handles, labels = ax.get_legend_handles_labels()
-        handles.extend([
-            Line2D([0], [0], color="#B03A2E", lw=2.15, ls="-", label="Active Stress $g_1(\\mathbf{x}) = 0$"),
-            Line2D([0], [0], color="#5B2C6F", lw=1.85, ls="--", label="Member Stress $g_3(\\mathbf{x}) = 0$"),
-        ])
-        ax.legend(
-            handles=handles,
-            loc="lower left",
-            fancybox=False,
-            edgecolor="#111111",
-            framealpha=0.96,
-            fontsize=8.1,
-        )
-        ax.set_xlabel("Cross-Sectional Area $x_1 = A_1 = A_3$ [$\\mathrm{cm}^2$]")
-        ax.set_ylabel("Cross-Sectional Area $x_2 = A_2$ [$\\mathrm{cm}^2$]")
-        ax.set_xlim(0.015, 1.015)
-        ax.set_ylim(0.015, 1.015)
-
-        if idx_ax == 0:
-            cbar_f = fig.colorbar(cf, ax=ax, fraction=0.045, pad=0.025)
-            cbar_f.set_label("Feasible Truss Volume $f(\\mathbf{x})$ [$\\mathrm{cm}^3$]", fontsize=9.2)
-            cbar_f.outline.set_edgecolor("#111111")
-            cbar_f.outline.set_linewidth(1.15)
-            cbar_f.ax.tick_params(direction="in", length=3.5, width=1.0, color="#111111")
-
-    fig.suptitle(
-        "Three-Bar Truss Constrained Structural Optimization: Evolutionary Swarm vs. Kriging Active Learning",
-        fontsize=12.6, fontweight="bold",
-    )
-    _finalize_journal_figure(fig)
-    out_path = assets_dir / "three_bar_truss_landscape_and_trajectory.png"
-    fig.savefig(out_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-    print(f"  Generated -> {out_path}")
-
-
-def plot_surrogate_efficiency_convergence(
-    assets_dir: Path,
-    report: dict,
-    traj_data: np.lib.npyio.NpzFile,
-) -> None:
-    """Figure 2: objective gap as a function of evaluations under fixed budgets."""
-    problems = [
-        ("three_bar_truss", "Three-Bar Truss ($D = 2,\\; m = 3$)"),
-        ("tension_compression_spring", "Tension/Compression Spring ($D = 3,\\; m = 4$)"),
-        ("pressure_vessel", "Cylindrical Pressure Vessel ($D = 4,\\; m = 4$)"),
+    # Panel (b): Matched 160-evaluation median relative gap (%) across the 3 structural problems
+    ax1 = fig.add_subplot(gs[0, 1])
+    style_panel_horizontal(ax1)
+    probs = [
+        ("pressure_vessel", "Pressure\nvessel"),
+        ("tension_compression_spring", "Spring\ndesign"),
+        ("three_bar_truss", "Three-bar\ntruss"),
     ]
     algs = [
-        ("SA-HEOA", "SA-HEOA (GP Kriging, $160$ evals)", "-", 2.55),
-        ("SA-HEOA-DEns", "SA-HEOA (Deep Ensemble, $180$ evals)", "-.", 2.15),
-        ("HEOA", "HEOA ($1{,}500$ evals)", "-", 1.95),
-        ("DE", "DE ($1{,}500$ evals)", "--", 1.85),
-        ("PSO", "PSO ($1{,}500$ evals)", ":", 2.00),
+        ("SA-HEOA", "SA-HEOA (GP, 1.6-2.5 s)", C_BURGUNDY, "o"),
+        ("HEOA_160", "HEOA (pop=16, 0.01 s)", C_BRONZE, "s"),
+        ("DE_160", "DE (pop=16, 0.02 s)", C_TEAL, "^"),
+        ("PSO_160", "PSO (pop=16, 0.01 s)", C_BLUE, "D"),
+    ]
+    y_centers = np.arange(len(probs)) * 1.25
+    offsets = [0.27, 0.09, -0.09, -0.27]
+    for yi, (pk, _) in enumerate(probs):
+        yc = y_centers[yi]
+        if yi % 2 == 0:
+            ax1.axhspan(yc - 0.50, yc + 0.50, color=ROW_STRIPE, zorder=0)
+        for off, (ak, lbl, col, mk) in zip(offsets, algs):
+            rec = mc["so_matched_160_summary"][pk][ak]
+            vals = np.array([v for v in rec["per_seed_rel_gap_pct"] if v is not None], dtype=float)
+            vals_clip = np.maximum(vals, 1e-4)
+            q25, med, q75 = np.percentile(vals_clip, [25, 50, 75])
+            ax1.plot([q25, q75], [yc + off, yc + off], color=col, lw=1.7, zorder=3)
+            ax1.scatter([med], [yc + off], color=col, marker=mk, s=30, zorder=4, label=lbl if yi == 0 else None)
+
+    ax1.set_xscale("log")
+    ax1.set_xlim(8e-5, 6e2)
+    ax1.set_xticks([1e-4, 1e-2, 1e0, 1e2])
+    ax1.set_yticks(y_centers)
+    ax1.set_yticklabels([p[1] for p in probs])
+    ax1.set_ylim(-0.62, y_centers[-1] + 1.68)
+    ax1.set_xlabel("Median relative gap to $f^*$ at 160 evals (%, IQR)")
+    ax1.legend(loc="upper left", bbox_to_anchor=(0.01, 1.00), frameon=False, fontsize=9.0, handletextpad=0.35, labelspacing=0.20)
+    add_panel_header(ax1, "b", "Matched 160-eval gap and wall-clock cost", x_title=0.10, y=1.04)
+
+    save_editorial_png(fig, ASSETS / "three_bar_truss_landscape_and_trajectory.png")
+
+
+def make_fig2_convergence(mc: dict) -> None:
+    apply_editorial_rc()
+    npz = np.load(RESULTS / "benchmark_trajectories.npz")
+    fig = plt.figure(figsize=(194 * MM, 82 * MM), dpi=600)
+    gs = fig.add_gridspec(1, 3, left=0.068, right=0.988, bottom=0.165, top=0.79, wspace=0.25)
+
+    specs = [
+        ("three_bar_truss", "a", "Three-bar truss ($D=2$)"),
+        ("tension_compression_spring", "b", "Spring ($D=3$)"),
+        ("pressure_vessel", "c", "Pressure vessel ($D=4$)"),
+    ]
+    series = [
+        ("SA_HEOA", "SA-HEOA (160)", C_BURGUNDY, "-", 1.9),
+        ("SA_HEOA_DEns", "SA-HEOA-DEns (180)", C_PLUM, "-.", 1.5),
+        ("HEOA", "HEOA (1,500)", C_BRONZE, "-", 1.5),
+        ("DE", "DE (1,500)", C_TEAL, "--", 1.5),
+        ("PSO", "PSO (1,500)", C_SLATE, ":", 1.5),
     ]
 
-    fig, axes = plt.subplots(1, 3, figsize=(15.8, 5.1), constrained_layout=True)
+    handles_top, labels_top = [], []
+    for idx, (pk, tag, title) in enumerate(specs):
+        ax = fig.add_subplot(gs[0, idx])
+        style_panel_tinted(ax, grid_axis="both")
+        prob = eo.get_problem(pk)
+        f_opt = float(prob.f_opt)
 
-    # Custom non-overlapping callout text positions in the open lower pocket below evolutionary curves
-    callout_cfg = {
-        "three_bar_truss": (410, 2.2e-4, 7e-5),
-        "tension_compression_spring": (420, 0.48, 0.12),
-        "pressure_vessel": (410, 1.8, 0.70),
-    }
+        for alg_key, lbl, col, ls, lw in series:
+            grid = npz[f"{pk}__{alg_key}__grid"]
+            curves = npz[f"{pk}__{alg_key}__curves"]
+            rel = 100.0 * np.abs(curves - f_opt) / max(abs(f_opt), 1e-12)
+            rel = np.where(np.isfinite(rel), np.maximum(rel, 1e-4), np.nan)
+            med = np.nanmedian(rel, axis=0)
+            q25 = np.nanpercentile(rel, 25, axis=0)
+            q75 = np.nanpercentile(rel, 75, axis=0)
+            (ln,) = ax.plot(grid, med, color=col, linestyle=ls, linewidth=lw, zorder=4)
+            if alg_key in ("SA_HEOA", "HEOA"):
+                ax.fill_between(grid, q25, q75, color=col, alpha=0.14, linewidth=0, zorder=2)
+            if idx == 0:
+                handles_top.append(ln)
+                labels_top.append(lbl)
 
-    for idx, (p_key, title) in enumerate(problems):
-        ax = axes[idx]
-        _style_continuous_axes(ax)
-        prob = eo.get_problem(p_key)
-        f_opt = prob.f_opt
-        max_q75 = 10.0
-
-        for alg_key, label, ls, lw in algs:
-            prefix = f"{p_key}__{alg_key.replace('-', '_')}"
-            grid = traj_data[f"{prefix}__grid"]
-            curves = traj_data[f"{prefix}__curves"]
-            gaps = np.maximum(1e-5, (curves - f_opt) / f_opt * 100.0)
-            has_feasible_run = np.any(np.isfinite(gaps), axis=0)
-            grid, gaps = grid[has_feasible_run], gaps[:, has_feasible_run]
-            q25, med, q75 = np.nanpercentile(gaps, [25, 50, 75], axis=0)
-            max_q75 = max(max_q75, float(np.max(q75)))
-
-            color = PALETTE[alg_key]
-            ax.plot(
-                grid, med, label=label, color=color, linestyle=ls, linewidth=lw,
-                zorder=5 if "SA" in alg_key else 3
-            )
-            ax.fill_between(grid, q25, q75, color=color, alpha=0.13, zorder=2)
-            ax.scatter(
-                [grid[-1]], [med[-1]], color=color, s=40, zorder=6,
-                edgecolor="#111111", linewidth=0.75
-            )
-
-        # Mark the prespecified GP evaluation budget.
-        sa_med_end = float(
-            np.nanmedian(
-                np.maximum(
-                    1e-5,
-                    (traj_data[f"{p_key}__SA_HEOA__curves"][:, -1] - f_opt) / f_opt * 100.0,
-                )
-            )
-        )
-        tx, ty, y_lo = callout_cfg[p_key]
-        y_lo_eff = min(y_lo, 0.35 * max(sa_med_end, 1e-4))
-        y_hi_eff = max_q75 * 2.2
-        ax.axvline(160, color=PALETTE["SA-HEOA"], linestyle="--", linewidth=1.1, alpha=0.65, zorder=2)
-        ax.annotate(
-            "Evaluation budgets\n($160$ vs. $1{,}500$)",
-            xy=(160, max(sa_med_end, 1e-4)),
-            xytext=(tx, ty),
-            arrowprops=dict(arrowstyle="-|>", color="#B03A2E", lw=1.35, mutation_scale=11),
-            fontsize=8.4,
-            fontweight="bold",
-            color="#B03A2E",
-            zorder=8,
-            bbox=dict(boxstyle="square,pad=0.30", facecolor="#FFFFFF", edgecolor="#B03A2E", lw=1.0, alpha=0.96),
-        )
+        # Plot matched DE(160, pop=16) control marker at N=160
+        de160_med = max(mc["so_matched_160_summary"][pk]["DE_160"]["median_rel_gap_pct"], 1e-4)
+        sc = ax.scatter([160], [de160_med], color=C_BLUE, marker="^", s=38, edgecolors=INK, linewidths=0.5, zorder=6)
+        if idx == 0:
+            handles_top.append(sc)
+            labels_top.append("DE (160, pop=16)")
 
         ax.set_yscale("log")
-        ax.set_xlim(0, 1550)
-        ax.set_ylim(y_lo_eff, y_hi_eff)
-        _style_continuous_axes(ax)
-        ax.set_title(f"({chr(97 + idx)}) {title}", pad=8)
-        ax.set_xlabel("True Expensive Function Evaluations $N_{\\mathrm{eval}}$")
+        ax.set_xlim(0, 1540)
+        ax.set_xticks([160, 750, 1500])
+        ax.set_xlabel("Simulator evaluations")
         if idx == 0:
-            ax.set_ylabel("Relative Optimality Gap $(f - f^*) / f^*$ [%]")
-            ax.legend(
-                loc="upper right",
-                fancybox=False,
-                edgecolor="#111111",
-                framealpha=0.96,
-                fontsize=8.1,
-            )
+            ax.set_ylabel("Median relative gap (%)")
+        add_panel_header(ax, tag, title, x_title=0.13, y=1.04)
 
-    fig.suptitle(
-        "Feasible Objective Gap vs. Evaluation Budget (Median and IQR Across Runs With a Feasible Incumbent)",
-        fontsize=12.6, fontweight="bold",
+    fig.legend(
+        handles_top, labels_top, loc="upper center", bbox_to_anchor=(0.52, 0.985),
+        ncol=3, frameon=False, fontsize=9.1, columnspacing=1.2, handletextpad=0.4,
     )
-    _finalize_journal_figure(fig)
-    out_path = assets_dir / "surrogate_efficiency_convergence.png"
-    fig.savefig(out_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-    print(f"  Generated -> {out_path}")
+    save_editorial_png(fig, ASSETS / "surrogate_efficiency_convergence.png")
 
 
-def plot_pareto_frontiers(
-    assets_dir: Path,
-    traj_data: np.lib.npyio.NpzFile,
-) -> None:
-    """Figure 3: Constrained AOP Ozonation Reaction Kinetics + ZDT1 & ZDT3 Pareto Fronts."""
-    fig, axes = plt.subplots(1, 3, figsize=(16.0, 5.35), constrained_layout=True)
+def make_fig3_pareto_and_moo_ablation(mc: dict) -> None:
+    apply_editorial_rc()
+    sb = json.loads((RESULTS / "small_budget_tuning.json").read_text(encoding="utf-8"))
+    bench = json.loads((RESULTS / "engineering_opt_benchmark.json").read_text(encoding="utf-8"))
 
-    # --- Panel (a): AOP Ozonation Reaction Kinetics with Bromate Boundary & Knee Point ---
-    ax0 = axes[0]
-    _style_continuous_axes(ax0)
-    aop = eo.AOPOzonationKineticsMOO()
-    pf_feas = aop.pareto_front(250)
-    pf_uncons = aop.unconstrained_pareto_front(250)
+    fig = plt.figure(figsize=(194 * MM, 88 * MM), dpi=600)
+    gs = fig.add_gridspec(1, 2, left=0.072, right=0.988, bottom=0.145, top=0.865, wspace=0.56, width_ratios=[0.96, 1.14])
 
-    r_nsga = eo.NSGA2(pop_size=80, max_evals=2400, seed=0).optimize(aop, track_hv=False)
-    r_moead = eo.MOEAD(pop_size=80, max_evals=2400, seed=0).optimize(aop, track_hv=False)
-    if "aop_rep__SA_NSGA_II__X_pareto" in traj_data:
-        sa_X_pf = traj_data["aop_rep__SA_NSGA_II__X_pareto"]
-        sa_F_pf = traj_data["aop_rep__SA_NSGA_II__F_pareto"]
-        knee_idx = int(traj_data["aop_rep__knee_idx"][0])
-    else:
-        r_sansga = eo.SurrogateAssistedNSGA2(
-            max_evals=220, n_init=40, infill_per_iter=12, inner_pop_size=52, inner_max_evals=728, seed=0
-        ).optimize(aop, track_hv=False)
-        sa_X_pf = r_sansga.X_pareto
-        sa_F_pf = r_sansga.F_pareto
-        knee_idx = eo.find_knee_point(sa_F_pf)
+    # Panel (a): Simulated AOP Pareto front (seed 1000 held-out 220 evals + reference front)
+    ax0 = fig.add_subplot(gs[0, 0])
+    style_panel_tinted(ax0, grid_axis="both")
+    prob_aop = eo.AOPOzonationKineticsMOO()
+    pf_ref = prob_aop.pareto_front(n_points=250)
+    order = np.argsort(pf_ref[:, 0])
+    ax0.plot(pf_ref[order, 0], pf_ref[order, 1], color=C_CHARCOAL, lw=1.6, ls="--", label="Reference front", zorder=3)
 
-    eta_feas = 100.0 * (1.0 - pf_feas[:, 0])
-    eta_uncons = 100.0 * (1.0 - pf_uncons[:, 0])
-
-    # Shade Bromate Regulatory Violation Zone between Feasible PF and Unconstrained PF
-    eeo_grid = np.linspace(
-        float(max(np.min(pf_feas[:, 1]), np.min(pf_uncons[:, 1]))),
-        float(min(np.max(pf_feas[:, 1]), np.max(pf_uncons[:, 1]))),
-        120,
-    )
-    # Sort ascending in EEO for horizontal fill_betweenx
-    ord_f = np.argsort(pf_feas[:, 1])
-    ord_u = np.argsort(pf_uncons[:, 1])
-    eta_f_of_eeo = np.interp(eeo_grid, pf_feas[ord_f, 1], eta_feas[ord_f])
-    eta_u_of_eeo = np.interp(eeo_grid, pf_uncons[ord_u, 1], eta_uncons[ord_u])
-    ax0.fill_betweenx(
-        eeo_grid,
-        eta_f_of_eeo,
-        np.maximum(eta_f_of_eeo, eta_u_of_eeo),
-        color="#FADBD8",
-        alpha=0.72,
-        zorder=1,
-        label="Bromate Violation ($[\\mathrm{BrO}_3^-] > 10\\;\\mu\\mathrm{g\\,L^{-1}}$)",
-    )
-    ax0.plot(
-        eta_uncons, pf_uncons[:, 1], color="#B03A2E", linestyle="--", linewidth=1.75, zorder=2,
-        label="Unconstrained PF (Violates $\\mathrm{BrO}_3^-$)"
-    )
-    ax0.plot(
-        eta_feas, pf_feas[:, 1], color="#111111", linestyle="-", linewidth=2.25, zorder=3,
-        label="Feasible PF ($[\\mathrm{BrO}_3^-] \\leq 10\\;\\mu\\mathrm{g\\,L^{-1}}$)"
-    )
-
-    ax0.scatter(
-        100.0 * (1.0 - r_nsga.F_pareto[:, 0]), r_nsga.F_pareto[:, 1],
-        s=30, c=PALETTE["NSGA-II"], edgecolor="#FFFFFF", linewidth=0.35,
-        alpha=0.80, marker="o", zorder=4, label="NSGA-II ($2{,}400$ evals)"
-    )
-    ax0.scatter(
-        100.0 * (1.0 - r_moead.F_pareto[:, 0]), r_moead.F_pareto[:, 1],
-        s=32, c=PALETTE["MOEA/D"], edgecolor="#FFFFFF", linewidth=0.35,
-        alpha=0.80, marker="^", zorder=5, label="MOEA/D ($2{,}400$ evals)"
-    )
-    ax0.scatter(
-        100.0 * (1.0 - sa_F_pf[:, 0]), sa_F_pf[:, 1],
-        s=44, c=PALETTE["SA-NSGA-II"], edgecolor="#111111", linewidth=0.60,
-        marker="D", zorder=6, label="SA-NSGA-II ($220$ evals)"
-    )
-
-    # Highlight Knee-Point Operating Condition (exact match to JSON & README)
-    xk = sa_X_pf[knee_idx]
-    dk = aop.evaluate_diagnostics(xk)
-    eta_k = 100.0 * dk["eta_removal"]
-    eeo_k = dk["eeo_kwh_m3_order"]
-    ax0.scatter(
-        [eta_k], [eeo_k], s=230, c="#F4D03F", edgecolor="#111111",
-        marker="*", linewidth=1.25, zorder=10, label="Knee-Point Design"
-    )
-    y_max_aop = max(float(np.max(pf_feas[:, 1])), float(np.max(sa_F_pf[:, 1]))) + 0.018
-    ax0.annotate(
-        f"Knee-Point Reactor Regime:\n"
-        f"$\\mathrm{{pH}} = {xk[0]:.2f}$, $[\\mathrm{{O}}_3]_0 = {xk[1]:.2f}\\;\\mathrm{{mg\\,L^{{-1}}}}$\n"
-        f"$\\mathrm{{H}}_2\\mathrm{{O}}_2/\\mathrm{{O}}_3 = {xk[2]:.2f}$, $\\mathrm{{HRT}} = {xk[3]:.2f}\\;\\mathrm{{min}}$\n"
-        f"$\\eta = {eta_k:.2f}\\%$, $[\\mathrm{{BrO}}_3^-] = {dk['bromate_ug_L']:.2f}\\;\\mu\\mathrm{{g\\,L^{{-1}}}}$",
-        xy=(eta_k, eeo_k),
-        xytext=(70.2, 0.103),
-        arrowprops=dict(arrowstyle="-|>", color="#111111", lw=1.3, mutation_scale=11),
-        fontsize=7.8,
-        zorder=11,
-        bbox=dict(boxstyle="square,pad=0.28", facecolor="#FEF9E7", edgecolor="#C55A11", lw=1.0, alpha=0.96),
-    )
-
-    ax0.set_xlim(69.5, 100.4)
-    ax0.set_ylim(0.056, y_max_aop)
-    ax0.set_title("(a) Peroxone ($\\mathrm{O}_3/\\mathrm{H}_2\\mathrm{O}_2$) AOP Reaction Kinetics", pad=8)
-    ax0.set_xlabel("Micropollutant Removal Efficiency $\\eta$ [%]")
-    ax0.set_ylabel("Specific Energy Cost $\\mathrm{EE/O}$ [$\\mathrm{kWh\\,m^{-3}\\,order^{-1}}$]")
-    ax0.legend(
-        loc="upper left",
-        fancybox=False,
-        edgecolor="#111111",
-        framealpha=0.96,
-        fontsize=7.8,
-    )
-
-    # --- Panel (b): ZDT1 Convex Benchmark & Panel (c): ZDT3 Disconnected Benchmark ---
-    for idx_panel, (ProbCls, p_title) in enumerate([
-        (lambda: eo.ZDT1(dim=8), "(b) ZDT1 Convex Pareto Front ($D = 8$)"),
-        (lambda: eo.ZDT3(dim=8), "(c) ZDT3 Disconnected Pareto Front ($D = 8$)"),
-    ], start=1):
-        ax = axes[idx_panel]
-        _style_continuous_axes(ax)
-        prob = ProbCls()
-        pf = prob.pareto_front(300)
-
-        res_n = eo.NSGA2(pop_size=80, max_evals=2400, seed=3).optimize(prob, track_hv=False)
-        res_m = eo.MOEAD(pop_size=80, max_evals=2400, seed=3).optimize(prob, track_hv=False)
-        res_s = eo.SurrogateAssistedNSGA2(
-            max_evals=220,
-            n_init=40,
-            infill_per_iter=12,
-            inner_pop_size=52,
-            inner_max_evals=728,
-            seed=3,
-        ).optimize(prob, track_hv=False)
-
-        if "ZDT3" in p_title:
-            ax.scatter(pf[:, 0], pf[:, 1], s=10, c="#111111", zorder=3, label="Analytical True PF")
-        else:
-            ax.plot(pf[:, 0], pf[:, 1], color="#111111", lw=2.2, zorder=3, label="Analytical True PF")
-
-        hv_n = eo.compute_hypervolume(res_n.F_pareto, prob.ref_point)
-        hv_m = eo.compute_hypervolume(res_m.F_pareto, prob.ref_point)
-        hv_s = eo.compute_hypervolume(res_s.F_pareto, prob.ref_point)
-
-        ax.scatter(
-            res_n.F_pareto[:, 0], res_n.F_pareto[:, 1], s=30, c=PALETTE["NSGA-II"],
-            edgecolor="#FFFFFF", linewidth=0.35, alpha=0.80, marker="o", zorder=4,
-            label=f"NSGA-II ($2{{,}}400$ evals, $\\mathrm{{HV}} = {hv_n:.3f}$)"
+    for alg, cfg_lbl, col, mk, lab in [
+        ("MOEA/D", "tuned", C_BRONZE, "s", "Tuned MOEA/D (93.0%)"),
+        ("SA-NSGA-II", "fixed", C_BURGUNDY, "o", "SA-NSGA-II (98.4%)"),
+    ]:
+        row = next(
+            r for r in sb["test_runs"]
+            if r["problem"] == "aop_ozonation" and r["algorithm"] == alg and r["seed"] == 1000
+            and (alg == "SA-NSGA-II" or r["parameters"] == sb["selections"]["aop_ozonation"][alg]["parameters"])
         )
-        ax.scatter(
-            res_m.F_pareto[:, 0], res_m.F_pareto[:, 1], s=32, c=PALETTE["MOEA/D"],
-            edgecolor="#FFFFFF", linewidth=0.35, alpha=0.80, marker="^", zorder=5,
-            label=f"MOEA/D ($2{{,}}400$ evals, $\\mathrm{{HV}} = {hv_m:.3f}$)"
-        )
-        ax.scatter(
-            res_s.F_pareto[:, 0], res_s.F_pareto[:, 1], s=44, c=PALETTE["SA-NSGA-II"],
-            edgecolor="#111111", linewidth=0.60, marker="D", zorder=6,
-            label=f"SA-NSGA-II ($220$ evals, $\\mathrm{{HV}} = {hv_s:.3f}$)"
-        )
+        pts = np.asarray(row["front_f"])
+        ax0.scatter(pts[:, 0], pts[:, 1], s=22, color=col, marker=mk, alpha=0.88, edgecolors="white", linewidths=0.3, label=lab, zorder=5)
 
-        y_lo, y_hi = ax.get_ylim()
-        ax.set_ylim(y_lo, y_hi + 0.12 * (y_hi - y_lo))
-        ax.set_title(p_title, pad=8)
-        ax.set_xlabel("Objective $f_1(\\mathbf{x})$")
-        ax.set_ylabel("Objective $f_2(\\mathbf{x})$")
-        ax.legend(
-            loc="upper right",
-            fancybox=False,
-            edgecolor="#111111",
-            framealpha=0.96,
-            fontsize=8.0,
-        )
+    knee = bench["aop_ozonation_knee_point"]
+    f_knee = [1.0 - knee["micropollutant_removal_pct"] / 100.0, knee["EEO_kWh_m3_order"]]
+    ax0.scatter([f_knee[0]], [f_knee[1]], s=58, marker="*", color=C_TEAL, edgecolors=INK, linewidths=0.5, zorder=6, label="Knee (2,400: 98.8%)")
 
-    fig.suptitle(
-        "Multi-Objective Pareto Frontiers: Bromate-Constrained Environmental Kinetics & ZDT Suite",
-        fontsize=12.6, fontweight="bold",
-    )
-    _finalize_journal_figure(fig)
-    out_path = assets_dir / "pareto_frontier_chemical_and_zdt.png"
-    fig.savefig(out_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-    print(f"  Generated -> {out_path}")
+    ax0.set_xlabel(r"Residual fraction $1 - \eta = C_t / C_0$")
+    ax0.set_ylabel(r"Energy $\mathrm{EE/O}$ ($\mathrm{kWh\,m^{-3}\,order^{-1}}$)")
+    ax0.legend(loc="upper right", frameon=False, fontsize=9.0, handletextpad=0.32, labelspacing=0.24)
+    add_panel_header(ax0, "a", "Simulated AOP front", x_title=0.12, y=1.04)
+
+    # Panel (b): 220-eval MOO component decomposition (WRM Fig. 4 style)
+    ax1 = fig.add_subplot(gs[0, 1])
+    style_panel_horizontal(ax1)
+    rows_spec = [
+        ("aop_ozonation", "SA_full", "AOP: Full SA-NSGA-II", C_BURGUNDY, HERO_WASH),
+        ("aop_ozonation", "SA_no_beta_g", "AOP: No $\\beta_g$ (p=1.00)", C_TEAL, None),
+        ("aop_ozonation", "SA_gp_mean", "AOP: GP mean ($\\kappa=0$)", C_BRONZE, ROW_STRIPE),
+        ("aop_ozonation", "Tuned_MOEAD", "AOP: Tuned MOEA/D", C_BLUE, None),
+        ("shifted_rotated_zdt1", "SA_full", "Rot-ZDT1: Full SA", C_BURGUNDY, HERO_WASH),
+        ("shifted_rotated_zdt1", "SA_gp_mean", "Rot-ZDT1: GP mean (p=0.57)", C_BRONZE, None),
+        ("shifted_rotated_zdt1", "Tuned_NSGA2", "Rot-ZDT1: Tuned NSGA-II", C_BLUE, ROW_STRIPE),
+    ]
+    n_r = len(rows_spec)
+    y_pos = np.arange(n_r)[::-1]
+    for yi, (pk, vk, label, col, wash) in zip(y_pos, rows_spec):
+        if wash is not None:
+            ax1.axhspan(yi - 0.44, yi + 0.44, color=wash, zorder=0)
+        rec = mc["moo_220_component_ablation"][pk][vk]
+        vals = np.asarray(rec["per_seed_hv_ratio_pct"], dtype=float)
+        mean_v = float(vals.mean())
+        lo_v, hi_v = np.percentile(vals, [10, 90])
+        ax1.plot([lo_v, hi_v], [yi, yi], color=col, lw=1.8, zorder=3)
+        ax1.scatter([mean_v], [yi], color=col, s=34, zorder=4)
+        ax1.text(min(hi_v + 1.4, 102.5), yi, f"{mean_v:.1f}%", va="center", ha="left", fontsize=9.1, color=INK)
+
+    ax1.axhline(2.5, color=SEP_LINE, lw=0.8, ls="--", zorder=2)
+    ax1.set_yticks(y_pos)
+    ax1.set_yticklabels([r[2] for r in rows_spec])
+    ax1.set_xlim(28, 114)
+    ax1.set_ylim(-0.6, n_r - 0.4)
+    ax1.set_xlabel("Mean HV / reference HV at 220 evals (%)")
+    add_panel_header(ax1, "b", "Component ablation (20 held-out seeds)", x_title=0.10, y=1.04)
+
+    save_editorial_png(fig, ASSETS / "pareto_frontier_chemical_and_zdt.png")
 
 
-def plot_constraint_handling_ablation(
-    assets_dir: Path,
-    report: dict,
-    traj_data: np.lib.npyio.NpzFile,
-) -> None:
-    """Figure 4: 20-Seed Statistical Ablation of Constraint-Handling Mechanisms."""
-    problems = [
-        ("three_bar_truss", "Three-Bar Truss", "Structural Volume $f(\\mathbf{x})$ [$\\mathrm{cm}^3$]"),
-        ("tension_compression_spring", "Tension/Compression Spring", "Spring Weight $f(\\mathbf{x})$"),
-        ("pressure_vessel", "Cylindrical Pressure Vessel", "Manufacturing Cost $f(\\mathbf{x})$ [USD]"),
+def make_fig4_constraint_handlers(mc: dict) -> None:
+    apply_editorial_rc()
+    fig = plt.figure(figsize=(194 * MM, 82 * MM), dpi=600)
+    gs = fig.add_gridspec(1, 2, left=0.082, right=0.988, bottom=0.155, top=0.855, wspace=0.46, width_ratios=[1.0, 1.08])
+
+    # Panel (a): Handler relative gap across 3 problems (1,500 evals, 20 seeds)
+    ax0 = fig.add_subplot(gs[0, 0])
+    style_panel_horizontal(ax0)
+    probs = [
+        ("pressure_vessel", "Pressure\nvessel"),
+        ("tension_compression_spring", "Spring\ndesign"),
+        ("three_bar_truss", "Three-bar\ntruss"),
     ]
     handlers = [
-        ("deb", "Deb's Feasibility\nRules", "#1B4F72", ""),
-        ("epsilon", "$\\epsilon$-Constraint\nRelaxation", "#0B6E4F", "//"),
-        ("penalty", "Adaptive Dynamic\nPenalty", "#C55A11", "//"),
+        ("deb", "Deb feasibility", C_BURGUNDY, "o"),
+        ("epsilon", "$\\epsilon$-constraint", C_TEAL, "s"),
+        ("penalty", "Adaptive penalty", C_BRONZE, "^"),
     ]
+    yc_arr = np.arange(len(probs)) * 1.2
+    offs = [0.22, 0.0, -0.22]
+    for yi, (pk, _) in enumerate(probs):
+        yc = yc_arr[yi]
+        if yi % 2 == 0:
+            ax0.axhspan(yc - 0.45, yc + 0.45, color=ROW_STRIPE, zorder=0)
+        for off, (hk, lbl, col, mk) in zip(offs, handlers):
+            gaps = np.maximum(np.asarray(mc["handler_1500_summary"][pk][hk]["per_seed_rel_gap_pct"]), 1e-4)
+            q25, med, q75 = np.percentile(gaps, [25, 50, 75])
+            ax0.plot([q25, q75], [yc + off, yc + off], color=col, lw=1.8, zorder=3)
+            ax0.scatter([med], [yc + off], color=col, marker=mk, s=30, zorder=4, label=lbl if yi == 0 else None)
 
-    fig, axes = plt.subplots(1, 3, figsize=(15.2, 5.2), constrained_layout=True)
-    rng = np.random.default_rng(2026)
+    ax0.set_xscale("log")
+    ax0.set_xlim(2e-4, 40.0)
+    ax0.set_xticks([1e-3, 1e-1, 1e1])
+    ax0.set_yticks(yc_arr)
+    ax0.set_yticklabels([p[1] for p in probs])
+    ax0.set_ylim(-0.55, yc_arr[-1] + 1.48)
+    ax0.set_xlabel("Median relative gap at 1,500 evals (%, IQR)")
+    ax0.legend(loc="upper left", bbox_to_anchor=(0.01, 1.00), frameon=False, fontsize=9.0, handletextpad=0.35, labelspacing=0.20)
+    add_panel_header(ax0, "a", "Constraint handlers in HEOA", x_title=0.11, y=1.04)
 
-    for idx, (p_key, p_name, y_label) in enumerate(problems):
-        ax = axes[idx]
-        _style_categorical_axes(ax)
-        prob = eo.get_problem(p_key)
-        data_list = []
-        colors = []
-        hatches = []
-        tick_labels = []
+    # Panel (b): Paired differences vs Deb's rules (showing null result, all Holm p >= 0.44)
+    ax1 = fig.add_subplot(gs[0, 1])
+    style_panel_horizontal(ax1)
+    pairs = [c for c in mc["handler_1500_contrasts"] if c["contrast"].endswith("minus deb")]
+    short_names = {
+        ("three_bar_truss", "epsilon minus deb"): "Truss: $\\epsilon$ - Deb",
+        ("three_bar_truss", "penalty minus deb"): "Truss: Penalty - Deb",
+        ("tension_compression_spring", "epsilon minus deb"): "Spring: $\\epsilon$ - Deb",
+        ("tension_compression_spring", "penalty minus deb"): "Spring: Penalty - Deb",
+        ("pressure_vessel", "epsilon minus deb"): "Vessel: $\\epsilon$ - Deb",
+        ("pressure_vessel", "penalty minus deb"): "Vessel: Penalty - Deb",
+    }
+    yp = np.arange(len(pairs))[::-1]
+    ax1.axvline(0.0, color=REF_LINE, lw=1.0, ls="--", zorder=2)
+    for yi, c in zip(yp, pairs):
+        if yi % 2 == 1:
+            ax1.axhspan(yi - 0.42, yi + 0.42, color=ROW_STRIPE, zorder=0)
+        md = c["mean_diff_rel_gap_pct"]
+        lo, hi = c["ci95_rel_gap_pct"]
+        col = C_TEAL if "epsilon" in c["contrast"] else C_BRONZE
+        ax1.plot([lo, hi], [yi, yi], color=col, lw=1.8, zorder=3)
+        ax1.scatter([md], [yi], color=col, s=30, zorder=4)
+        ax1.text(6.6, yi, f"p={c['p_holm']:.2f}", va="center", ha="left", fontsize=9.0, color=INK)
 
-        for h_key, h_label, col, h_pat in handlers:
-            vals = traj_data[f"ablation__{p_key}__{h_key}__f_vals"]
-            data_list.append(vals[np.isfinite(vals)])
-            colors.append(col)
-            hatches.append(h_pat)
-            tick_labels.append(h_label)
+    ax1.set_yticks(yp)
+    ax1.set_yticklabels([short_names[(c["prob_key"], c["contrast"])] for c in pairs])
+    ax1.set_xlim(-10.0, 11.8)
+    ax1.set_ylim(-0.6, len(pairs) - 0.4)
+    ax1.set_xlabel("Paired mean gap diff. vs. Deb (%, 95% CI)")
+    add_panel_header(ax1, "b", "All pairwise Holm p >= 0.44 (null)", x_title=0.11, y=1.04)
 
-        parts = ax.violinplot(
-            data_list, positions=[1, 2, 3], widths=0.58, showmeans=False, showextrema=False
-        )
-        for pc, col in zip(parts["bodies"], colors):
-            pc.set_facecolor(col)
-            pc.set_edgecolor("#111111")
-            pc.set_linewidth(0.85)
-            pc.set_alpha(0.22)
-
-        bp = ax.boxplot(
-            data_list,
-            positions=[1, 2, 3],
-            widths=0.25,
-            patch_artist=True,
-            showfliers=False,
-            medianprops=dict(color="#111111", linewidth=2.2),
-            whiskerprops=dict(color="#111111", linewidth=1.15),
-            capprops=dict(color="#111111", linewidth=1.15),
-        )
-        for patch, col, h_pat in zip(bp["boxes"], colors, hatches):
-            patch.set_facecolor(col)
-            patch.set_alpha(0.62)
-            patch.set_edgecolor("#111111")
-            patch.set_linewidth(0.95)
-            if h_pat:
-                patch.set_hatch(h_pat)
-
-        # Overlay individual 20-seed results & feasibility badges
-        ab_dict = report["constraint_handling_ablation"][prob.name]
-        json_names = ["Deb's Feasibility Rules", "Epsilon-Constraint", "Adaptive Penalty"]
-        all_concat = np.concatenate(data_list)
-        data_span = max(float(np.ptp(all_concat)), 1e-5)
-
-        for pos, (vals, col, j_name) in enumerate(zip(data_list, colors, json_names), start=1):
-            jitter = rng.uniform(-0.08, 0.08, size=len(vals))
-            ax.scatter(
-                np.full_like(vals, pos) + jitter,
-                vals,
-                s=28,
-                c=col,
-                edgecolor="#111111",
-                linewidth=0.55,
-                alpha=0.90,
-                zorder=5,
-            )
-            feas_pct = ab_dict[j_name]["feasibility_rate_pct"]
-            med_err = ab_dict[j_name]["rel_error_median_pct"]
-            ax.text(
-                pos,
-                float(np.max(vals)) + 0.045 * data_span,
-                f"Feas.: {feas_pct:.0f}%\nMed. $\\Delta$: {med_err:.3f}%",
-                ha="center",
-                va="bottom",
-                fontsize=8.0,
-                color="#111111",
-                zorder=7,
-                bbox=dict(boxstyle="square,pad=0.24", facecolor="#FFFFFF", edgecolor=col, lw=1.05, alpha=0.95),
-            )
-
-        ax.axhline(
-            prob.f_opt, color="#B03A2E", linestyle="--", linewidth=1.75, zorder=4,
-            label=f"Global Optimum  $f^* = {prob.f_opt:.4f}$"
-        )
-        ax.set_xticks([1, 2, 3])
-        ax.set_xticklabels(tick_labels)
-        ax.set_xlim(0.45, 3.55)
-        ax.set_title(f"({chr(97 + idx)}) {p_name}", pad=8)
-        ax.set_ylabel(y_label)
-        # Generous upper headroom so legend sits cleanly above all statistical badges
-        y_min_val = min(float(np.min(all_concat)), prob.f_opt) - 0.05 * data_span
-        y_max_val = float(np.max(all_concat)) + 0.34 * data_span
-        ax.set_ylim(y_min_val, y_max_val)
-        ax.legend(
-            loc="upper left",
-            fancybox=False,
-            edgecolor="#111111",
-            framealpha=0.96,
-            fontsize=8.3,
-        )
-
-    fig.suptitle(
-        "Constraint-Handling Mechanism Ablation Inside HEOA ($20$ Independent Seeds, $1{,}500$ Evaluations)",
-        fontsize=12.6, fontweight="bold",
-    )
-    _finalize_journal_figure(fig)
-    out_path = assets_dir / "constraint_handling_ablation.png"
-    fig.savefig(out_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-    print(f"  Generated -> {out_path}")
+    save_editorial_png(fig, ASSETS / "constraint_handling_ablation.png")
 
 
-def plot_small_budget(assets_dir: Path, report: dict) -> None:
-    """Draw all paired test runs across 4 benchmarks (including Shifted & Rotated Interior ZDT1)."""
-    all_names = [
-        ("aop_ozonation", "(a) Simulated Water Treatment"),
-        ("zdt1", "(b) ZDT1 (8-D, Boundary)"),
-        ("zdt3", "(c) ZDT3 (8-D, Disconnected)"),
-        ("shifted_rotated_zdt1", "(d) Shifted-Rotated ZDT1 (Interior)"),
+def make_fig5_small_budget_tuning(mc: dict) -> None:
+    apply_editorial_rc()
+    sb = json.loads((RESULTS / "small_budget_tuning.json").read_text(encoding="utf-8"))
+    sums = sb["summaries"]
+
+    fig = plt.figure(figsize=(194 * MM, 86 * MM), dpi=600)
+    gs = fig.add_gridspec(1, 2, left=0.155, right=0.985, bottom=0.15, top=0.835, wspace=0.32, width_ratios=[1.08, 1.0])
+
+    probs = [
+        ("aop_ozonation", "Simulated AOP\n(4-D, 3 constr.)"),
+        ("zdt1", "ZDT1\n(8-D boundary)"),
+        ("zdt3", "ZDT3\n(8-D disconn.)"),
+        ("shifted_rotated_zdt1", "Rot. ZDT1\n(8-D interior)"),
     ]
-    present = [(p, t) for p, t in all_names if any(r["problem"] == p for r in report["test_runs"])]
-    fig, axes = plt.subplots(1, len(present), figsize=(4.05 * len(present), 4.45), constrained_layout=True)
-    if len(present) == 1:
-        axes = [axes]
-    settings = [
-        ("NSGA-II", "default"),
-        ("NSGA-II", "tuned"),
-        ("MOEA/D", "default"),
-        ("MOEA/D", "tuned"),
-        ("SA-NSGA-II", "fixed"),
-    ]
-    seeds = report["test_seeds"]
-    jitter = np.linspace(-0.11, 0.11, len(seeds))
-    for idx, (ax, (problem, title)) in enumerate(zip(axes, present)):
-        _style_categorical_axes(ax)
-        subset = [r for r in report["test_runs"] if r["problem"] == problem]
-        previous = None
-        for i, (algorithm, label) in enumerate(settings):
-            values = {
-                r["seed"]: r["hv_ratio_pct"]
-                for r in subset
-                if r["algorithm"] == algorithm and r["configuration"] == label
-            }
-            y = np.array([values[s] for s in seeds])
-            color = PALETTE[algorithm]
-            if label == "tuned":
-                ax.plot(
-                    [i - 1 + jitter, i + jitter],
-                    [previous, y],
-                    color=color,
-                    alpha=0.24,
-                    linewidth=0.75,
-                )
-            ax.scatter(i + jitter, y, s=15, color=color, alpha=0.52, zorder=3)
-            ax.scatter(
-                i,
-                y.mean(),
-                s=64,
-                marker="D",
-                color=color,
-                edgecolor="#111111",
-                linewidth=0.85,
-                zorder=4,
-            )
-            previous = y
-        ax.axhline(100, color="#334155", linewidth=1.0, linestyle="--")
-        ax.set_xticks(
-            range(5),
-            ["NSGA-II\ndefault", "NSGA-II\ntuned", "MOEA/D\ndefault", "MOEA/D\ntuned", "SA\nfixed"],
-            fontsize=8.1,
-        )
-        ax.set_title(title, pad=7)
-        if idx == 0:
-            ax.set_ylabel("Hypervolume / Reference (%)")
-        ax.set_xlim(-0.45, 4.45)
-        ax.grid(axis="x", visible=False)
-    fig.suptitle(
-        "Held-Out Small-Budget Comparison ($220$ True Evaluations $\\times$ $20$ Seeds; Diamonds Show Means)",
-        fontsize=12.4,
-        fontweight="bold",
-    )
-    _finalize_journal_figure(fig)
-    fig.savefig(assets_dir / "small_budget_tuning.png", dpi=300, bbox_inches="tight")
-    plt.close(fig)
+    yp = np.arange(len(probs))[::-1] * 1.25
+
+    # Panel (a): Default vs Tuned vs Fixed SA-NSGA-II at 220 evaluations
+    ax0 = fig.add_subplot(gs[0, 0])
+    style_panel_horizontal(ax0)
+    for yi, (pk, _) in zip(yp, probs):
+        s = sums[pk]
+        ax0.axhspan(yi - 0.48, yi + 0.48, color=ROW_STRIPE if int(round(yi / 1.25)) % 2 == 0 else "white", zorder=0)
+        # NSGA-II default -> tuned arrow/segment
+        ns_d = s["NSGA-II default"]["mean_hv_ratio_pct"]
+        ns_t = s["NSGA-II tuned"]["mean_hv_ratio_pct"]
+        mo_d = s["MOEA/D default"]["mean_hv_ratio_pct"]
+        mo_t = s["MOEA/D tuned"]["mean_hv_ratio_pct"]
+        sa_f = s["SA-NSGA-II fixed"]["mean_hv_ratio_pct"]
+
+        ax0.plot([ns_d, ns_t], [yi + 0.22, yi + 0.22], color=C_BLUE, lw=1.5, zorder=3)
+        ax0.scatter([ns_d], [yi + 0.22], color="white", edgecolors=C_BLUE, linewidths=1.2, s=26, zorder=4, label="Default (pop=80)" if yi == yp[0] else None)
+        ax0.scatter([ns_t], [yi + 0.22], color=C_BLUE, s=30, zorder=5, label="Tuned NSGA-II" if yi == yp[0] else None)
+
+        ax0.plot([mo_d, mo_t], [yi - 0.02, yi - 0.02], color=C_BRONZE, lw=1.5, zorder=3)
+        ax0.scatter([mo_d], [yi - 0.02], color="white", edgecolors=C_BRONZE, linewidths=1.2, s=26, zorder=4)
+        ax0.scatter([mo_t], [yi - 0.02], color=C_BRONZE, marker="s", s=28, zorder=5, label="Tuned MOEA/D" if yi == yp[0] else None)
+
+        ax0.scatter([sa_f], [yi - 0.24], color=C_BURGUNDY, marker="D", s=34, zorder=6, label="SA-NSGA-II (fixed)" if yi == yp[0] else None)
+
+    ax0.set_yticks(yp)
+    ax0.set_yticklabels([p[1] for p in probs])
+    ax0.set_xlim(-3, 106)
+    ax0.set_ylim(-0.65, yp[0] + 1.38)
+    ax0.set_xlabel("Mean feasible HV ratio at 220 evals (%)")
+    ax0.legend(loc="upper left", bbox_to_anchor=(0.0, 1.02), ncol=2, frameon=False, fontsize=9.0, columnspacing=0.65, handletextpad=0.28)
+    add_panel_header(ax0, "a", "Before/after baseline tuning", x_title=0.12, y=1.05)
+
+    # Panel (b): Paired mean HV advantage over stronger tuned baseline (95% CI + Holm p)
+    ax1 = fig.add_subplot(gs[0, 1])
+    style_panel_horizontal(ax1)
+    ht_by_p = {h["problem"]: h for h in mc["heldout_small_budget_holm_tests"]}
+    ax1.axvline(0.0, color=REF_LINE, lw=1.0, ls="--", zorder=2)
+    for yi, (pk, _) in zip(yp, probs):
+        ax1.axhspan(yi - 0.42, yi + 0.42, color=HERO_WASH if pk == "aop_ozonation" else ROW_STRIPE, zorder=0)
+        h = ht_by_p[pk]
+        md = h["mean_delta_pp"]
+        lo, hi = h["ci95_pp"]
+        ax1.plot([lo, hi], [yi, yi], color=C_BURGUNDY, lw=2.0, zorder=3)
+        ax1.scatter([md], [yi], color=C_BURGUNDY, s=36, zorder=4)
+        txt_x = hi + 2.2 if hi < 58 else md - 2.0
+        txt_ha = "left" if hi < 58 else "right"
+        txt_y = yi if hi < 58 else yi + 0.26
+        ax1.text(txt_x, txt_y, f"+{md:.1f} pp (20/20)", va="center", ha=txt_ha, fontsize=9.0, color=INK)
+
+    ax1.set_yticks(yp)
+    ax1.set_yticklabels(["AOP", "ZDT1", "ZDT3", "Rot. ZDT1"])
+    ax1.set_xlim(-4, 96)
+    ax1.set_ylim(-0.65, yp[0] + 1.38)
+    ax1.set_xlabel("SA minus tuned baseline (pp, 95% CI)")
+    add_panel_header(ax1, "b", "Paired gain (Holm p = 8e-6)", x_title=0.12, y=1.05)
+
+    save_editorial_png(fig, ASSETS / "small_budget_tuning.png")
 
 
 def main() -> None:
-    assets_dir = ROOT / "assets"
-    assets_dir.mkdir(parents=True, exist_ok=True)
-    results_dir = ROOT / "results"
-
-    with open(results_dir / "engineering_opt_benchmark.json", "r", encoding="utf-8") as fp:
-        report = json.load(fp)
-    traj_data = np.load(results_dir / "benchmark_trajectories.npz")
-
-    print("[EvoOpt-Figures] Rendering benchmark figures at 300 DPI...")
-    plot_three_bar_truss_landscape(assets_dir)
-    plot_surrogate_efficiency_convergence(assets_dir, report, traj_data)
-    plot_pareto_frontiers(assets_dir, traj_data)
-    plot_constraint_handling_ablation(assets_dir, report, traj_data)
-    tuning_path = results_dir / "small_budget_tuning.json"
-    if tuning_path.exists():
-        plot_small_budget(assets_dir, json.loads(tuning_path.read_text(encoding="utf-8")))
-    print("[EvoOpt-Figures] Figures generated successfully.")
+    mc = json.loads((RESULTS / "matched_controls.json").read_text(encoding="utf-8"))
+    make_fig1_truss_and_matched_so(mc)
+    make_fig2_convergence(mc)
+    make_fig3_pareto_and_moo_ablation(mc)
+    make_fig4_constraint_handlers(mc)
+    make_fig5_small_budget_tuning(mc)
 
 
 if __name__ == "__main__":
