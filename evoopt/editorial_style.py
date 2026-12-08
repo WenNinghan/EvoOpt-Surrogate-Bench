@@ -12,7 +12,6 @@ Enforces:
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Sequence
 
@@ -63,7 +62,7 @@ def apply_editorial_rc() -> None:
     """Apply print-native Times New Roman Bold + STIX math editorial rcParams."""
     mpl.rcParams.update({
         "font.family": "serif",
-        "font.serif": ["Times New Roman"],
+        "font.serif": ["Times New Roman", "STIXGeneral", "Liberation Serif", "DejaVu Serif"],
         "mathtext.fontset": "stix",
         "font.weight": "bold",
         "axes.labelweight": "bold",
@@ -176,23 +175,46 @@ def enforce_qa_gates(fig: plt.Figure, min_pt: float = 9.0) -> None:
             assert not leg.get_frame_on(), f"Axes legend has frameon=True on {ax}!"
 
     min_found = 999.0
+    for leg in fig.legends:
+        if leg.get_visible():
+            for lt in leg.get_texts():
+                if lt.get_text().strip():
+                    fs = float(lt.get_fontsize())
+                    min_found = min(min_found, fs)
+                    assert fs >= min_pt - 1e-6, f"Figure legend font {fs} pt < {min_pt} pt on {lt.get_text()!r}"
     for ax in fig.axes:
+        if not ax.get_visible():
+            continue
         for p in ax.patches:
             assert not isinstance(p, FancyBboxPatch), f"Forbidden FancyBboxPatch found on {ax}!"
         for txt in ax.texts:
-            if not txt.get_text().strip():
+            if not txt.get_visible() or not txt.get_text().strip():
                 continue
             assert txt.get_bbox_patch() is None, f"Forbidden text bbox on: {txt.get_text()!r}"
             fs = float(txt.get_fontsize())
             min_found = min(min_found, fs)
             assert fs >= min_pt - 1e-6, f"Font size {fs} pt < {min_pt} pt on {txt.get_text()!r}"
-        for lbl in (ax.get_xticklabels() + ax.get_yticklabels() + [ax.xaxis.label, ax.yaxis.label, ax.title]):
-            if lbl.get_text().strip():
+        axis_labels: list[mpl.text.Text] = [ax.title]
+        if ax.xaxis.get_visible():
+            axis_labels.extend(ax.get_xticklabels())
+            axis_labels.append(ax.xaxis.label)
+        if ax.yaxis.get_visible():
+            axis_labels.extend(ax.get_yticklabels())
+            axis_labels.append(ax.yaxis.label)
+        for lbl in axis_labels:
+            if lbl.get_visible() and lbl.get_text().strip():
                 fs = float(lbl.get_fontsize())
                 min_found = min(min_found, fs)
                 assert fs >= min_pt - 1e-6, f"Axis/tick font {fs} pt < {min_pt} pt on {lbl.get_text()!r}"
+        leg = ax.get_legend()
+        if leg is not None and leg.get_visible():
+            for lt in leg.get_texts():
+                if lt.get_text().strip():
+                    fs = float(lt.get_fontsize())
+                    min_found = min(min_found, fs)
+                    assert fs >= min_pt - 1e-6, f"Axes legend font {fs} pt < {min_pt} pt on {lt.get_text()!r}"
     for txt in fig.texts:
-        if txt.get_text().strip():
+        if txt.get_visible() and txt.get_text().strip():
             assert txt.get_bbox_patch() is None, f"Forbidden fig text bbox on {txt.get_text()!r}"
             fs = float(txt.get_fontsize())
             min_found = min(min_found, fs)
@@ -201,8 +223,13 @@ def enforce_qa_gates(fig: plt.Figure, min_pt: float = 9.0) -> None:
     # Pixel-level bounding-box non-overlap gate across all visible text & tick labels
     renderer = fig.canvas.get_renderer()
     boxes: list[tuple[str, mpl.transforms.Bbox]] = []
+    seen_text_ids: set[int] = set()
 
     def _collect(t_obj: mpl.text.Text) -> None:
+        obj_id = id(t_obj)
+        if obj_id in seen_text_ids:
+            return
+        seen_text_ids.add(obj_id)
         if not t_obj.get_visible():
             return
         s = t_obj.get_text().strip()
@@ -217,6 +244,10 @@ def enforce_qa_gates(fig: plt.Figure, min_pt: float = 9.0) -> None:
 
     for txt in fig.texts:
         _collect(txt)
+    for leg in fig.legends:
+        if leg.get_visible():
+            for lt in leg.get_texts():
+                _collect(lt)
     for ax in fig.axes:
         if not ax.get_visible():
             continue
@@ -224,14 +255,17 @@ def enforce_qa_gates(fig: plt.Figure, min_pt: float = 9.0) -> None:
             _collect(txt)
         xlo, xhi = sorted(ax.get_xlim())
         ylo, yhi = sorted(ax.get_ylim())
-        for xt, lbl in zip(ax.get_xticks(), ax.get_xticklabels()):
-            if xlo - 1e-9 <= xt <= xhi + 1e-9:
-                _collect(lbl)
-        for yt, lbl in zip(ax.get_yticks(), ax.get_yticklabels()):
-            if ylo - 1e-9 <= yt <= yhi + 1e-9:
-                _collect(lbl)
-        for lbl in [ax.xaxis.label, ax.yaxis.label, ax.title]:
-            _collect(lbl)
+        if ax.xaxis.get_visible():
+            for xt, lbl in zip(ax.get_xticks(), ax.get_xticklabels()):
+                if xlo - 1e-9 <= xt <= xhi + 1e-9:
+                    _collect(lbl)
+            _collect(ax.xaxis.label)
+        if ax.yaxis.get_visible():
+            for yt, lbl in zip(ax.get_yticks(), ax.get_yticklabels()):
+                if ylo - 1e-9 <= yt <= yhi + 1e-9:
+                    _collect(lbl)
+            _collect(ax.yaxis.label)
+        _collect(ax.title)
         leg = ax.get_legend()
         if leg is not None and leg.get_visible():
             for lt in leg.get_texts():
@@ -272,17 +306,26 @@ def save_editorial_png(fig: plt.Figure, out_path: str | Path, min_pt: float = 9.
 
 
 def holm_adjust(p_values: Sequence[float]) -> list[float]:
-    """Step-down Holm-Bonferroni multiplicity adjustment (Holm 1979)."""
+    """Step-down Holm-Bonferroni multiplicity adjustment (Holm 1979).
+
+    Preserves full float64 precision and rejects NaN, non-finite, or out-of-[0, 1] inputs.
+    """
     m = len(p_values)
     if m == 0:
         return []
-    indexed = sorted(enumerate(p_values), key=lambda x: x[1])
+    validated: list[float] = []
+    for raw_p in p_values:
+        p = float(raw_p)
+        if not np.isfinite(p) or p < 0.0 or p > 1.0:
+            raise ValueError(f"holm_adjust requires finite p-values in [0, 1], got {raw_p!r}.")
+        validated.append(p)
+    indexed = sorted(enumerate(validated), key=lambda x: x[1])
     adj = [0.0] * m
     running_max = 0.0
     for rank, (orig_idx, p) in enumerate(indexed):
-        val = min(1.0, float(p) * (m - rank))
+        val = min(1.0, p * (m - rank))
         running_max = max(running_max, val)
-        adj[orig_idx] = round(running_max, 6)
+        adj[orig_idx] = float(running_max)
     return adj
 
 
@@ -294,6 +337,8 @@ def paired_bootstrap_ci(
 ) -> tuple[float, float, float]:
     """Return (mean_diff, ci_low, ci_high) via percentile paired bootstrap."""
     arr = np.asarray(diff, dtype=np.float64)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        raise ValueError("paired_bootstrap_ci requires a non-empty array of finite values.")
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, len(arr), size=(n_boot, len(arr)))
     means = arr[idx].mean(axis=1)

@@ -1,14 +1,38 @@
 """Select small-budget direct optimizers on development seeds, then test frozen configurations."""
 
+from __future__ import annotations
+
 import argparse
-import json
-import os
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
-from run_benchmarks import ROOT, _build_moo_problem
-import evoopt as eo
+import json
+import os
+from pathlib import Path
+import platform
+import sys
+import warnings
+
+if sys.platform == "win32" and hasattr(platform, "_wmi"):
+    # Avoid Windows WMI serialization hangs in spawned multiprocessing workers
+    platform._wmi = None
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 import numpy as np
 from threadpoolctl import threadpool_limits
+import torch
+
+torch.set_num_threads(1)
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import evoopt as eo
+from evoopt.editorial_style import paired_bootstrap_ci
 
 
 BUDGET = 220
@@ -17,9 +41,11 @@ BASELINES = ("NSGA-II", "MOEA/D")
 TUNING_SEEDS = tuple(range(100, 108))
 TEST_SEEDS = tuple(range(1000, 1020))
 SA_CONFIG = {"n_init": 40, "infill_per_iter": 12, "inner_pop_size": 52, "inner_max_evals": 728}
+REF_FRONT_POINTS = 1000
+BOOTSTRAP_SEED = 2026
 
 
-def candidates(algorithm):
+def candidates(algorithm: str):
     options = [{"pop_size": 80}]  # Original benchmark, also eligible for selection.
     for pop in (10, 20, 40):
         for eta_m in (5, 20):
@@ -34,15 +60,13 @@ def candidates(algorithm):
 
 
 @lru_cache(maxsize=None)
-def reference(problem_key):
-    problem = _build_moo_problem(problem_key)
-    front = problem.pareto_front(n_points=250)
-    return front, eo.compute_hypervolume(front, problem.ref_point)
+def reference(problem_key: str):
+    return eo.reference_front_and_hv(problem_key, n_points=REF_FRONT_POINTS)
 
 
 def run(job):
     problem_key, algorithm, config, seed = job
-    problem = _build_moo_problem(problem_key)
+    problem = eo.build_moo_benchmark(problem_key)
     front_ref, hv_ref = reference(problem_key)
     optimizer = {"NSGA-II": eo.NSGA2, "MOEA/D": eo.MOEAD, "SA-NSGA-II": eo.SurrogateAssistedNSGA2}[algorithm]
     result = optimizer(max_evals=BUDGET, seed=seed, **config).optimize(problem, track_hv=False)
@@ -52,9 +76,14 @@ def run(job):
     front = result.F_pareto[feasible]
     hv = eo.compute_hypervolume(front, problem.ref_point)
     record = {
-        "problem": problem_key, "algorithm": algorithm, "parameters": config, "seed": seed,
-        "n_evals": result.n_evals, "n_feasible_pareto": len(front), "hv": hv,
-        "hv_ratio_pct": 100 * hv / hv_ref,
+        "problem": problem_key,
+        "algorithm": algorithm,
+        "parameters": config,
+        "seed": seed,
+        "n_evals": result.n_evals,
+        "n_feasible_pareto": len(front),
+        "hv": hv,
+        "hv_ratio_pct": 100.0 * hv / hv_ref,
         "igd": eo.compute_igd(front, front_ref, normalize=False) if len(front) else None,
     }
     if seed in TEST_SEEDS:
@@ -67,8 +96,11 @@ def summarize(rows):
     hv = [r["hv_ratio_pct"] for r in rows]
     igd = [r["igd"] for r in rows if r["igd"] is not None]
     return {
-        "n": len(rows), "feasible_runs": len(igd), "mean_hv_ratio_pct": float(np.mean(hv)),
-        "sd_hv_ratio_pct": float(np.std(hv, ddof=1)), "mean_igd_feasible": float(np.mean(igd)) if igd else None,
+        "n": len(rows),
+        "feasible_runs": len(igd),
+        "mean_hv_ratio_pct": float(np.mean(hv)),
+        "sd_hv_ratio_pct": float(np.std(hv, ddof=1)),
+        "mean_igd_feasible": float(np.mean(igd)) if igd else None,
     }
 
 
@@ -77,37 +109,64 @@ def paired_difference(sa, other):
     second = {r["seed"]: r["hv_ratio_pct"] for r in other}
     if first.keys() != second.keys() or len(first) != len(sa) or len(second) != len(other):
         raise ValueError("Unpaired or duplicate test seeds")
-    diffs = np.array([first[s] - second[s] for s in sorted(first)])
-    rng = np.random.default_rng(20261119)
-    sample = rng.choice(diffs, (10000, len(diffs)), replace=True).mean(axis=1)
+    diffs = np.array([first[s] - second[s] for s in sorted(first)], dtype=np.float64)
+    mean_d, lo_d, hi_d = paired_bootstrap_ci(diffs, n_boot=10000, seed=BOOTSTRAP_SEED)
     return {
-        "mean_delta_pp": float(np.mean(diffs)),
-        "paired_percentile95_pp": np.quantile(sample, [0.025, 0.975]).tolist(),
+        "mean_delta_pp": mean_d,
+        "paired_percentile95_pp": [lo_d, hi_d],
         "sa_wins": int(np.count_nonzero(diffs > 0)),
         "ties": int(np.count_nonzero(diffs == 0)),
     }
 
 
-def limit_threads():
+def limit_threads() -> None:
     threadpool_limits(limits=1)
+    torch.set_num_threads(1)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
-    args = parser.parse_args()
+    cache_group = parser.add_mutually_exclusive_group()
+    cache_group.add_argument(
+        "--force",
+        action="store_true",
+        help="Recompute all tuning and held-out test runs from scratch (default behavior).",
+    )
+    cache_group.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse matching cached runs from results/small_budget_tuning.json (prints explicit cache warning).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
     grid = {a: candidates(a) for a in BASELINES}
     root = ROOT / "results"
     root.mkdir(exist_ok=True)
     path = root / "small_budget_tuning.json"
+
     prior_tuning = {}
     prior_test = {}
-    if path.exists():
+    if args.resume and path.exists():
         old_data = json.loads(path.read_text(encoding="utf-8"))
         for r in old_data.get("tuning_runs", []):
             prior_tuning[(r["problem"], r["algorithm"], json.dumps(r["parameters"], sort_keys=True), r["seed"])] = r
         for r in old_data.get("test_runs", []):
             prior_test[(r["problem"], r["algorithm"], json.dumps(r["parameters"], sort_keys=True), r["seed"])] = r
+        msg = (
+            f"[CACHE HIT WARNING] --resume loaded {len(prior_tuning)} cached tuning runs and "
+            f"{len(prior_test)} cached test runs from {path}. "
+            "Pass --force (or omit --resume) to recompute from scratch."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=2)
+        print(msg, flush=True)
+    elif args.force:
+        print("[tune_small_budget] --force specified: recomputing all runs from scratch.", flush=True)
+    else:
+        print("[tune_small_budget] Running fresh full benchmark (pass --resume to reuse cache).", flush=True)
 
     all_tuning_specs = [
         (p, a, cfg, seed) for p in PROBLEMS for a in BASELINES for cfg in grid[a] for seed in TUNING_SEEDS
@@ -130,7 +189,7 @@ def main():
                 # First maximum in the declared grid resolves ties, including ties with the default.
                 ix = max(range(len(scores)), key=lambda i: scores[i]["mean_hv_ratio_pct"])
                 selections[problem][algorithm] = {"parameters": grid[algorithm][ix], "tuning_scores_in_grid_order": scores}
-        print(f"Tuning complete: {len(tuning)} runs. Testing frozen configurations...", flush=True)
+        print(f"Tuning complete: {len(tuning)} runs ({len(missing_tuning)} computed). Testing frozen configurations...", flush=True)
         test_jobs = []
         labels = []
         for problem in PROBLEMS:
@@ -164,15 +223,21 @@ def main():
                 summary["sa_minus_this"] = paired_difference(groups["SA-NSGA-II fixed"], rows)
             summaries[problem][name] = summary
     payload = {
-        "budget_per_run": BUDGET, "tuning_seeds": TUNING_SEEDS, "test_seeds": TEST_SEEDS,
-        "candidate_grid": grid, "fixed_surrogate": SA_CONFIG, "selection": "Maximum mean feasible-front HV ratio by problem and algorithm; empty feasible front receives zero HV; first candidate wins exact ties.",
+        "budget_per_run": BUDGET,
+        "tuning_seeds": list(TUNING_SEEDS),
+        "test_seeds": list(TEST_SEEDS),
+        "reference_front_points": REF_FRONT_POINTS,
+        "bootstrap_seed": BOOTSTRAP_SEED,
+        "candidate_grid": grid,
+        "fixed_surrogate": SA_CONFIG,
+        "selection": "Maximum mean feasible-front HV ratio by problem and algorithm; empty feasible front receives zero HV; first candidate wins exact ties.",
         "reference_hv": {p: reference(p)[1] for p in PROBLEMS},
         "evaluation_costs": {"tuning": BUDGET * len(tuning), "test": BUDGET * len(test)},
-        "selections": selections, "summaries": summaries, "tuning_runs": tuning, "test_runs": test,
+        "selections": selections,
+        "summaries": summaries,
+        "tuning_runs": tuning,
+        "test_runs": test,
     }
-    root = ROOT / "results"
-    root.mkdir(exist_ok=True)
-    path = root / "small_budget_tuning.json"
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     temp.replace(path)

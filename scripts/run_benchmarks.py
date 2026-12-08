@@ -2,15 +2,15 @@
 Reproducible 20-Seed Benchmark Runner for EvoOpt-Surrogate-Bench.
 
 Executes:
-  1. Constrained Engineering Optimization (20 seeds):
+  1. Constrained Engineering Optimization (20 seeds, 0-19):
      HEOA, DE, PSO (1,500 true evaluations) vs. SA-HEOA (GP Kriging, 160 evaluations)
-     and SA-HEOA-DEns (PyTorch Deep Ensemble, 180 evaluations) across:
+     and SA-HEOA-DEns (PyTorch Deep Ensemble, 160 evaluations, identical infill schedule) across:
        - Three-Bar Truss Design (D=2, 3 stress constraints)
        - Tension/Compression Spring Design (D=3, 4 nonlinear constraints)
        - Cylindrical Pressure Vessel Design (D=4, 4 nonlinear constraints)
-  2. Constraint-Handling Mechanism Ablation (20 seeds):
+  2. Constraint-Handling Mechanism Ablation (20 seeds, 0-19):
      Deb's Feasibility Rules vs. Epsilon-Constraint vs. Adaptive Dynamic Penalty.
-  3. Multi-Objective & Constrained Environmental Reaction Optimization (20 seeds):
+  3. Multi-Objective & Constrained Environmental Reaction Optimization (20 seeds, 0-19):
      NSGA-II & MOEA/D (2,400 evaluations) vs. SA-NSGA-II (220 evaluations) on
      ZDT1, ZDT3, and Peroxone (O3/H2O2) AOP Ozonation Reaction Kinetics (with
      WHO/EPA [BrO3-] <= 10 ug/L regulatory constraint).
@@ -32,14 +32,18 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-if hasattr(platform, "_wmi"):
+if sys.platform == "win32" and hasattr(platform, "_wmi"):
+    # Avoid Windows WMI serialization hangs when spawning multiprocessing workers importing PyTorch
     platform._wmi = None
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
 import numpy as np
 import pandas as pd
+from threadpoolctl import threadpool_limits
 import torch
 
 torch.set_num_threads(1)
@@ -54,10 +58,22 @@ import evoopt as eo
 N_SEEDS = 20
 EA_BUDGET = 1500
 SA_GP_BUDGET = 160
-SA_DENS_BUDGET = 180
+SA_DENS_BUDGET = 160
+SA_SO_CFG = {
+    "n_init": 24,
+    "infill_per_iter": 6,
+    "inner_pop_size": 32,
+    "inner_max_evals": 384,
+}
 
 MOO_EA_BUDGET = 2400
 MOO_SA_BUDGET = 220
+REF_FRONT_POINTS = 1000
+
+
+def _init_worker() -> None:
+    threadpool_limits(limits=1)
+    torch.set_num_threads(1)
 
 
 def _interp_curve(eval_grid: np.ndarray, hist_evals: np.ndarray, hist_y: np.ndarray) -> np.ndarray:
@@ -83,23 +99,19 @@ def _run_single_so_job(args: Tuple[str, str, int]) -> Dict[str, Any]:
     elif alg_name == "SA-HEOA":
         opt = eo.SurrogateAssistedHEOA(
             max_evals=SA_GP_BUDGET,
-            n_init=24,
             surrogate_type="gp",
-            infill_per_iter=6,
             seed=seed,
+            **SA_SO_CFG,
         )
-        grid = np.linspace(24, SA_GP_BUDGET, 35)
+        grid = np.linspace(SA_SO_CFG["n_init"], SA_GP_BUDGET, 35)
     elif alg_name == "SA-HEOA-DEns":
         opt = eo.SurrogateAssistedHEOA(
             max_evals=SA_DENS_BUDGET,
-            n_init=24,
             surrogate_type="deep_ensemble",
-            infill_per_iter=12,
-            inner_pop_size=28,
-            inner_max_evals=224,
             seed=seed,
+            **SA_SO_CFG,
         )
-        grid = np.linspace(24, SA_DENS_BUDGET, 40)
+        grid = np.linspace(SA_SO_CFG["n_init"], SA_DENS_BUDGET, 35)
     else:
         raise ValueError(f"Unknown algorithm: {alg_name}")
 
@@ -149,22 +161,10 @@ def _run_ablation_job(args: Tuple[str, str, int]) -> Dict[str, Any]:
     }
 
 
-def _build_moo_problem(prob_key: str) -> eo.MultiObjectiveProblem:
-    if prob_key == "zdt1":
-        return eo.ZDT1(dim=8)
-    if prob_key == "zdt3":
-        return eo.ZDT3(dim=8)
-    if prob_key == "shifted_rotated_zdt1":
-        return eo.ShiftedRotatedZDT1(dim=8, center=0.35, rotation_seed=2026)
-    if prob_key == "aop_ozonation":
-        return eo.AOPOzonationKineticsMOO()
-    raise ValueError(f"Unknown MOO problem: {prob_key}")
-
-
 def _run_moo_job(args: Tuple[str, str, int, int]) -> Dict[str, Any]:
     prob_key, alg_name, budget, seed = args
-    prob = _build_moo_problem(prob_key)
-    pf_ref = prob.pareto_front(n_points=250)
+    prob = eo.build_moo_benchmark(prob_key)
+    pf_ref, _ = eo.reference_front_and_hv(prob_key, n_points=REF_FRONT_POINTS)
 
     if alg_name == "NSGA-II":
         opt = eo.NSGA2(pop_size=80, max_evals=budget, seed=seed)
@@ -185,7 +185,7 @@ def _run_moo_job(args: Tuple[str, str, int, int]) -> Dict[str, Any]:
     res = opt.optimize(prob, track_hv=False)
     feasible_front = res.F_pareto[eo.compute_cv(res.G_pareto) <= 0.0]
     hv = eo.compute_hypervolume(feasible_front, prob.ref_point)
-    igd = eo.compute_igd(feasible_front, pf_ref, normalize=False)
+    igd = eo.compute_igd(feasible_front, pf_ref, normalize=False) if len(feasible_front) else float("inf")
 
     return {
         "problem": prob.name,
@@ -195,7 +195,7 @@ def _run_moo_job(args: Tuple[str, str, int, int]) -> Dict[str, Any]:
         "n_evals": int(res.n_evals),
         "n_pareto": int(len(feasible_front)),
         "hv": float(hv),
-        "igd": float(igd),
+        "igd": float(igd) if np.isfinite(igd) else None,
         "feasible": bool(len(feasible_front)),
     }
 
@@ -220,8 +220,8 @@ def main() -> None:
     results_dir = ROOT / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
 
-    n_workers = min(8, os.cpu_count() or 4)
-    print(f"[EvoOpt-Bench] Running 20-seed benchmarks across {n_workers} parallel workers...")
+    n_workers = min(4, os.cpu_count() or 2)
+    print(f"[EvoOpt-Bench] Running 20-seed benchmarks across {n_workers} parallel workers...", flush=True)
 
     so_problems = ["three_bar_truss", "tension_compression_spring", "pressure_vessel"]
     so_algs = ["HEOA", "DE", "PSO", "SA-HEOA", "SA-HEOA-DEns"]
@@ -236,23 +236,25 @@ def main() -> None:
 
     moo_problems = ["aop_ozonation", "zdt1", "zdt3"]
     moo_configs = [
-        ("NSGA-II", MOO_EA_BUDGET), ("MOEA/D", MOO_EA_BUDGET),
-        ("NSGA-II", MOO_SA_BUDGET), ("MOEA/D", MOO_SA_BUDGET),
+        ("NSGA-II", MOO_EA_BUDGET),
+        ("MOEA/D", MOO_EA_BUDGET),
+        ("NSGA-II", MOO_SA_BUDGET),
+        ("MOEA/D", MOO_SA_BUDGET),
         ("SA-NSGA-II", MOO_SA_BUDGET),
     ]
     moo_jobs = [
         (p, a, b, s) for p in moo_problems for a, b in moo_configs for s in range(N_SEEDS)
     ]
 
-    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+    with ProcessPoolExecutor(max_workers=n_workers, initializer=_init_worker) as pool:
         so_raw = list(pool.map(_run_single_so_job, so_jobs))
-        print(f"  [1/3] Single-objective engineering runs complete ({len(so_raw)} runs, {time.time()-t_start:.1f}s).")
+        print(f"  [1/3] Single-objective engineering runs complete ({len(so_raw)} runs, {time.time()-t_start:.1f}s).", flush=True)
 
         ablation_raw = list(pool.map(_run_ablation_job, ablation_jobs))
-        print(f"  [2/3] Constraint-handling ablation runs complete ({len(ablation_raw)} runs, {time.time()-t_start:.1f}s).")
+        print(f"  [2/3] Constraint-handling ablation runs complete ({len(ablation_raw)} runs, {time.time()-t_start:.1f}s).", flush=True)
 
         moo_raw = list(pool.map(_run_moo_job, moo_jobs))
-        print(f"  [3/3] Multi-objective Pareto runs complete ({len(moo_raw)} runs, {time.time()-t_start:.1f}s).")
+        print(f"  [3/3] Multi-objective Pareto runs complete ({len(moo_raw)} runs, {time.time()-t_start:.1f}s).", flush=True)
 
     # ------------------------------------------------------------------
     # Aggregate & Save Structured JSON + CSV + Trajectory Cache
@@ -320,7 +322,7 @@ def main() -> None:
                 "seed_f_values": [r["f_best"] if r["is_feasible"] else None for r in sub],
             }
 
-    # Compute Knee-Point engineering diagnostics on AOP Ozonation Reaction Kinetics (seed=0)
+    # Compute Knee-Point engineering diagnostics on AOP Ozonation Reaction Kinetics (SA-NSGA-II, 220 evals, seed=0)
     aop_prob = eo.AOPOzonationKineticsMOO()
     aop_sa_rep = eo.SurrogateAssistedNSGA2(
         max_evals=MOO_SA_BUDGET,
@@ -339,13 +341,12 @@ def main() -> None:
 
     moo_rows: List[Dict[str, Any]] = []
     for p_key in moo_problems:
-        prob_obj = _build_moo_problem(p_key)
-        pf_ref = prob_obj.pareto_front(250)
-        hv_ref = eo.compute_hypervolume(pf_ref, prob_obj.ref_point)
+        prob_obj = eo.build_moo_benchmark(p_key)
+        _, hv_ref = eo.reference_front_and_hv(p_key, n_points=REF_FRONT_POINTS)
         for alg, budget in moo_configs:
             sub = [r for r in moo_raw if r["prob_key"] == p_key and r["algorithm"] == alg and r["n_evals"] == budget]
             hvs = np.array([r["hv"] for r in sub], dtype=np.float64)
-            igds = np.array([r["igd"] for r in sub], dtype=np.float64)
+            igds = np.array([r["igd"] for r in sub if r["igd"] is not None], dtype=np.float64)
             feas = np.array([r["feasible"] for r in sub], dtype=bool)
             n_evals = int(sub[0]["n_evals"])
             savings = 100.0 * (1.0 - n_evals / MOO_EA_BUDGET)
@@ -363,10 +364,10 @@ def main() -> None:
                     "HV_Median": round(float(np.median(hvs)), 6),
                     "HV_Best": round(float(np.max(hvs)), 6),
                     "HV_Ratio_Pct": round(100.0 * float(np.mean(hvs)) / max(hv_ref, 1e-12), 2),
-                    "IGD_Mean": round(float(np.mean(igds)), 6),
-                    "IGD_Std": round(float(np.std(igds)), 6),
-                    "IGD_Median": round(float(np.median(igds)), 6),
-                    "IGD_Best": round(float(np.min(igds)), 6),
+                    "IGD_Mean": round(float(np.mean(igds)), 6) if len(igds) else None,
+                    "IGD_Std": round(float(np.std(igds)), 6) if len(igds) else None,
+                    "IGD_Median": round(float(np.median(igds)), 6) if len(igds) else None,
+                    "IGD_Best": round(float(np.min(igds)), 6) if len(igds) else None,
                     "Feasibility_Rate_Pct": round(100.0 * float(np.mean(feas)), 2),
                 }
             )
@@ -379,11 +380,14 @@ def main() -> None:
         "metadata": {
             "framework": "EvoOpt-Surrogate-Bench",
             "n_seeds": N_SEEDS,
+            "seeds": list(range(N_SEEDS)),
             "ea_budget": EA_BUDGET,
             "sa_heoa_gp_budget": SA_GP_BUDGET,
             "sa_heoa_deep_ensemble_budget": SA_DENS_BUDGET,
+            "sa_so_config": SA_SO_CFG,
             "moo_ea_budget": MOO_EA_BUDGET,
             "moo_sa_budget": MOO_SA_BUDGET,
+            "reference_front_points": REF_FRONT_POINTS,
             "elapsed_seconds": round(time.time() - t_start, 2),
         },
         "single_objective_benchmarks": so_summary,
@@ -393,6 +397,9 @@ def main() -> None:
         "single_objective_runs": [{k: v for k, v in r.items() if k not in ("grid", "curve")} for r in so_raw],
         "constraint_handling_runs": ablation_raw,
         "aop_ozonation_knee_point": {
+            "source_algorithm": "SA-NSGA-II",
+            "source_evals": MOO_SA_BUDGET,
+            "source_seed": 0,
             "pH": round(float(x_knee[0]), 3),
             "O3_dose_mg_L": round(float(x_knee[1]), 3),
             "H2O2_O3_molar_ratio": round(float(x_knee[2]), 3),
@@ -424,8 +431,8 @@ def main() -> None:
                 continue
             print(
                 f"  {alg:14s} | Evals={st['n_evals']:4d} (Save {st['eval_savings_pct']:5.1f}%) "
-                f"| Mean={st['f_best_mean']:.6f} +/- {st['f_best_std']:.6f} "
-                f"| Best={st['f_best_min']:.6f} | RelErr={st['rel_error_mean_pct']:.4f}%"
+                f"| Med={st['f_best_median']:.6f} | Mean={st['f_best_mean']:.6f} +/- {st['f_best_std']:.6f} "
+                f"| Best={st['f_best_min']:.6f} | MedRelErr={st['rel_error_median_pct']:.4f}%"
             )
 
     print("\n--- Multi-Objective Summary (20 Seeds) ---")

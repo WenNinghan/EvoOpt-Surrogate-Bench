@@ -13,15 +13,51 @@ Implements:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Optional
 import numpy as np
 
 
-def compute_cv(G: np.ndarray, tol: float = 0.0) -> np.ndarray:
-    """Compute total inequality constraint violation CV(x) = sum_j max(0, g_j(x))."""
+def compute_cv(
+    G: np.ndarray,
+    tol: float = 0.0,
+    scales: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Compute total inequality constraint violation CV(x) = sum_j max(0, g_j(x) - tol) / s_j.
+
+    Non-finite constraint entries are treated as infinite violation so NaN/Inf
+    never masquerade as feasible.
+    """
     G_arr = np.asarray(G, dtype=np.float64)
     if G_arr.size == 0:
         return np.zeros(G_arr.shape[:-1], dtype=np.float64)
-    return np.sum(np.maximum(0.0, G_arr - tol), axis=-1)
+    viol = np.where(np.isfinite(G_arr), np.maximum(0.0, G_arr - tol), np.inf)
+    if scales is not None:
+        s_arr = np.asarray(scales, dtype=np.float64)
+        safe_scales = np.where(np.isfinite(s_arr) & (s_arr > 1e-12), s_arr, 1.0)
+        viol = viol / safe_scales
+    return np.sum(viol, axis=-1)
+
+
+def _estimate_constraint_scales(G_init: np.ndarray) -> Optional[np.ndarray]:
+    """Estimate per-constraint positive-violation scale from initial population."""
+    G_arr = np.asarray(G_init, dtype=np.float64)
+    if G_arr.ndim != 2 or G_arr.shape[1] == 0:
+        return None
+    n_con = G_arr.shape[1]
+    scales = np.ones(n_con, dtype=np.float64)
+    for j in range(n_con):
+        col = G_arr[:, j]
+        pos = col[np.isfinite(col) & (col > 0.0)]
+        if len(pos) > 0:
+            s = float(np.percentile(pos, 75))
+            if s <= 1e-12:
+                s = float(np.max(pos))
+            scales[j] = max(s, 1e-12)
+        else:
+            fin = np.abs(col[np.isfinite(col)])
+            if len(fin) > 0:
+                scales[j] = max(float(np.median(fin)), 1e-12)
+    return scales
 
 
 class ConstraintHandler(ABC):
@@ -59,10 +95,17 @@ class ConstraintHandler(ABC):
         progress: float = 0.0,
     ) -> np.ndarray:
         """Return scalarized fitness values suitable for continuous ranking."""
+        f_arr = np.asarray(f, dtype=np.float64)
         cv = compute_cv(G)
-        feasible = cv <= 0.0
-        f_max = np.max(f[feasible]) if np.any(feasible) else np.max(f)
-        return np.where(feasible, f, f_max + 1e4 * (1.0 + cv))
+        feasible = (cv <= 0.0) & np.isfinite(f_arr)
+        f_fin = f_arr[np.isfinite(f_arr)]
+        f_max = (
+            float(np.max(f_arr[feasible]))
+            if np.any(feasible)
+            else (float(np.max(f_fin)) if len(f_fin) > 0 else 0.0)
+        )
+        f_scale = max(float(np.ptp(f_fin)) if len(f_fin) > 1 else abs(f_max), 1e-8)
+        return np.where(feasible, f_arr, f_max + f_scale * (1.0 + cv))
 
 
 class DebFeasibilityRules(ConstraintHandler):
@@ -76,8 +119,40 @@ class DebFeasibilityRules(ConstraintHandler):
 
     name = "DebFeasibilityRules"
 
-    def __init__(self, feas_tol: float = 0.0) -> None:
+    def __init__(
+        self,
+        feas_tol: float = 0.0,
+        normalize_constraints: bool = False,
+    ) -> None:
         self.feas_tol = float(feas_tol)
+        self.normalize_constraints = bool(normalize_constraints)
+        self._g_scales: Optional[np.ndarray] = None
+
+    def initialize(self, f_init: np.ndarray, G_init: np.ndarray) -> None:
+        self._g_scales = (
+            _estimate_constraint_scales(G_init) if self.normalize_constraints else None
+        )
+
+    def _cv(self, G: np.ndarray) -> np.ndarray:
+        return compute_cv(G, tol=self.feas_tol, scales=self._g_scales)
+
+    def penalized_objective(
+        self,
+        f: np.ndarray,
+        G: np.ndarray,
+        progress: float = 0.0,
+    ) -> np.ndarray:
+        f_arr = np.asarray(f, dtype=np.float64)
+        cv = self._cv(G)
+        feasible = (cv <= 0.0) & np.isfinite(f_arr)
+        f_fin = f_arr[np.isfinite(f_arr)]
+        f_max = (
+            float(np.max(f_arr[feasible]))
+            if np.any(feasible)
+            else (float(np.max(f_fin)) if len(f_fin) > 0 else 0.0)
+        )
+        f_scale = max(float(np.ptp(f_fin)) if len(f_fin) > 1 else abs(f_max), 1e-8)
+        return np.where(feasible, f_arr, f_max + f_scale * (1.0 + cv))
 
     def is_better(
         self,
@@ -87,10 +162,10 @@ class DebFeasibilityRules(ConstraintHandler):
         g_b: np.ndarray,
         progress: float = 0.0,
     ) -> bool:
-        cv_a = float(compute_cv(g_a, self.feas_tol))
-        cv_b = float(compute_cv(g_b, self.feas_tol))
-        feas_a = cv_a <= 0.0
-        feas_b = cv_b <= 0.0
+        cv_a = float(self._cv(g_a))
+        cv_b = float(self._cv(g_b))
+        feas_a = (cv_a <= 0.0) and bool(np.isfinite(f_a))
+        feas_b = (cv_b <= 0.0) and bool(np.isfinite(f_b))
 
         if feas_a and feas_b:
             return f_a < f_b
@@ -108,18 +183,20 @@ class DebFeasibilityRules(ConstraintHandler):
         G: np.ndarray,
         progress: float = 0.0,
     ) -> np.ndarray:
-        cv = compute_cv(G, self.feas_tol)
+        f_arr = np.asarray(f, dtype=np.float64)
+        cv = self._cv(G)
+        f_safe = np.where(np.isfinite(f_arr), f_arr, np.inf)
         # Lexicographic sort: primary key is cv (0 for all feasible), secondary key is f
-        return np.lexsort((f, cv))
+        return np.lexsort((f_safe, cv))
 
 
 class AdaptivePenaltyConstraintHandler(ConstraintHandler):
-    """Dynamic Annealing Penalty Constraint Handler.
+    """Dynamic Annealing Penalty Constraint Handler with Optional Constraint Scaling.
 
     Computes penalized fitness:
-        F_pen(x, t) = f(x) + lambda(t) * (CV(x) + CV(x)^2)
+        F_pen(x, t) = f(x) + lambda(t) * (CV_norm(x) + CV_norm(x)^2)
     where lambda(t) = base_penalty * (1 + alpha * (t / T_max)^beta) * scale_f
-    adapts automatically to objective scale and evolutionary progress.
+    adapts automatically to objective scale, constraint magnitudes, and progress.
     """
 
     name = "AdaptivePenalty"
@@ -129,16 +206,27 @@ class AdaptivePenaltyConstraintHandler(ConstraintHandler):
         base_penalty: float = 50.0,
         alpha: float = 200.0,
         beta: float = 2.0,
+        normalize_constraints: bool = True,
     ) -> None:
         self.base_penalty = float(base_penalty)
         self.alpha = float(alpha)
         self.beta = float(beta)
+        self.normalize_constraints = bool(normalize_constraints)
         self._f_scale = 1.0
+        self._g_scales: Optional[np.ndarray] = None
 
     def initialize(self, f_init: np.ndarray, G_init: np.ndarray) -> None:
-        span = float(np.percentile( np.abs(f_init), 75 ) - np.percentile( np.abs(f_init), 25 ))
-        med = float(np.median(np.abs(f_init)))
-        self._f_scale = max(med, span, 1.0)
+        f_arr = np.asarray(f_init, dtype=np.float64)
+        f_fin = f_arr[np.isfinite(f_arr)]
+        if len(f_fin) > 0:
+            span = float(np.percentile(f_fin, 75) - np.percentile(f_fin, 25))
+            med = float(np.median(np.abs(f_fin)))
+            self._f_scale = max(med, span, 1e-8)
+        else:
+            self._f_scale = 1.0
+        self._g_scales = (
+            _estimate_constraint_scales(G_init) if self.normalize_constraints else None
+        )
 
     def _penalty_factor(self, progress: float) -> float:
         p = float(np.clip(progress, 0.0, 1.0))
@@ -150,9 +238,10 @@ class AdaptivePenaltyConstraintHandler(ConstraintHandler):
         G: np.ndarray,
         progress: float = 0.0,
     ) -> np.ndarray:
-        cv = compute_cv(G)
+        f_arr = np.asarray(f, dtype=np.float64)
+        cv = compute_cv(G, scales=self._g_scales)
         lam = self._penalty_factor(progress)
-        return f + lam * (cv + np.square(cv))
+        return f_arr + lam * (cv + np.square(cv))
 
     def is_better(
         self,
@@ -162,11 +251,15 @@ class AdaptivePenaltyConstraintHandler(ConstraintHandler):
         g_b: np.ndarray,
         progress: float = 0.0,
     ) -> bool:
-        cv_a = float(compute_cv(g_a))
-        cv_b = float(compute_cv(g_b))
+        cv_a = float(compute_cv(g_a, scales=self._g_scales))
+        cv_b = float(compute_cv(g_b, scales=self._g_scales))
         lam = self._penalty_factor(progress)
         pen_a = f_a + lam * (cv_a + cv_a * cv_a)
         pen_b = f_b + lam * (cv_b + cv_b * cv_b)
+        if not np.isfinite(pen_a):
+            return False
+        if not np.isfinite(pen_b):
+            return True
         return pen_a < pen_b
 
     def rank_population(
@@ -176,7 +269,8 @@ class AdaptivePenaltyConstraintHandler(ConstraintHandler):
         progress: float = 0.0,
     ) -> np.ndarray:
         pen = self.penalized_objective(f, G, progress)
-        return np.argsort(pen)
+        pen_safe = np.where(np.isfinite(pen), pen, np.inf)
+        return np.argsort(pen_safe)
 
 
 class EpsilonConstraintHandler(ConstraintHandler):
@@ -195,15 +289,21 @@ class EpsilonConstraintHandler(ConstraintHandler):
         theta_quantile: float = 0.25,
         cp: float = 5.0,
         cutoff_ratio: float = 0.65,
+        normalize_constraints: bool = True,
     ) -> None:
         self.theta_quantile = float(theta_quantile)
         self.cp = float(cp)
         self.cutoff_ratio = float(cutoff_ratio)
+        self.normalize_constraints = bool(normalize_constraints)
         self.eps_0: float = 0.1
+        self._g_scales: Optional[np.ndarray] = None
 
     def initialize(self, f_init: np.ndarray, G_init: np.ndarray) -> None:
-        cv = compute_cv(G_init)
-        positive_cv = cv[cv > 0.0]
+        self._g_scales = (
+            _estimate_constraint_scales(G_init) if self.normalize_constraints else None
+        )
+        cv = compute_cv(G_init, scales=self._g_scales)
+        positive_cv = cv[np.isfinite(cv) & (cv > 0.0)]
         if len(positive_cv) > 0:
             self.eps_0 = float(np.quantile(positive_cv, self.theta_quantile))
         else:
@@ -215,6 +315,26 @@ class EpsilonConstraintHandler(ConstraintHandler):
             return 0.0
         return self.eps_0 * ((1.0 - p / self.cutoff_ratio) ** self.cp)
 
+    def penalized_objective(
+        self,
+        f: np.ndarray,
+        G: np.ndarray,
+        progress: float = 0.0,
+    ) -> np.ndarray:
+        f_arr = np.asarray(f, dtype=np.float64)
+        eps = self.epsilon_level(progress)
+        cv = compute_cv(G, scales=self._g_scales)
+        eff_cv = np.where(cv <= eps, 0.0, cv)
+        eff_feas = (eff_cv <= 0.0) & np.isfinite(f_arr)
+        f_fin = f_arr[np.isfinite(f_arr)]
+        f_max = (
+            float(np.max(f_arr[eff_feas]))
+            if np.any(eff_feas)
+            else (float(np.max(f_fin)) if len(f_fin) > 0 else 0.0)
+        )
+        f_scale = max(float(np.ptp(f_fin)) if len(f_fin) > 1 else abs(f_max), 1e-8)
+        return np.where(eff_feas, f_arr, f_max + f_scale * (1.0 + eff_cv))
+
     def is_better(
         self,
         f_a: float,
@@ -224,11 +344,11 @@ class EpsilonConstraintHandler(ConstraintHandler):
         progress: float = 0.0,
     ) -> bool:
         eps = self.epsilon_level(progress)
-        cv_a = float(compute_cv(g_a))
-        cv_b = float(compute_cv(g_b))
+        cv_a = float(compute_cv(g_a, scales=self._g_scales))
+        cv_b = float(compute_cv(g_b, scales=self._g_scales))
 
-        eff_cv_a = 0.0 if cv_a <= eps else cv_a
-        eff_cv_b = 0.0 if cv_b <= eps else cv_b
+        eff_cv_a = 0.0 if (cv_a <= eps and np.isfinite(f_a)) else cv_a
+        eff_cv_b = 0.0 if (cv_b <= eps and np.isfinite(f_b)) else cv_b
 
         if eff_cv_a == 0.0 and eff_cv_b == 0.0:
             return f_a < f_b
@@ -242,10 +362,12 @@ class EpsilonConstraintHandler(ConstraintHandler):
         G: np.ndarray,
         progress: float = 0.0,
     ) -> np.ndarray:
+        f_arr = np.asarray(f, dtype=np.float64)
         eps = self.epsilon_level(progress)
-        cv = compute_cv(G)
+        cv = compute_cv(G, scales=self._g_scales)
         eff_cv = np.where(cv <= eps, 0.0, cv)
-        return np.lexsort((f, eff_cv))
+        f_safe = np.where(np.isfinite(f_arr), f_arr, np.inf)
+        return np.lexsort((f_safe, eff_cv))
 
 
 def get_constraint_handler(name: str) -> ConstraintHandler:

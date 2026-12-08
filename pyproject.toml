@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=65.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,7 @@ name = "evoopt-surrogate-bench"
 version = "0.1.0"
 description = "Constrained Engineering Optimization & Surrogate-Assisted Evolutionary Algorithms (SAEA) Benchmark Suite"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
 requires-python = ">=3.9"
 authors = [
     {name = "Wen Ninghan"}
@@ -26,7 +26,7 @@ keywords = [
 dependencies = [
     "numpy>=1.24.0",
     "scipy>=1.10.0",
-    "scikit-learn>=1.3.0",
+    "threadpoolctl>=3.1.0",
     "torch>=2.0.0",
     "pandas>=2.0.0",
     "matplotlib>=3.7.0",

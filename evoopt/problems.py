@@ -17,6 +17,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Dict, Optional, Tuple
 import numpy as np
+from scipy.optimize import minimize
+
+from evoopt.metrics import compute_hypervolume
 
 
 class BenchmarkProblem(ABC):
@@ -214,7 +217,9 @@ class PressureVessel(BenchmarkProblem):
         else:
             x4_opt = 200.0
             roots = np.roots([4.0 / 3.0 * np.pi, 200.0 * np.pi, 0.0, -1296000.0])
-            x3_opt = float(np.real(roots[np.isreal(roots) & (np.real(roots) > 0)][0]))
+            x3_opt = float(
+                np.real(roots[(np.abs(np.imag(roots)) < 1e-10) & (np.real(roots) > 0)][0])
+            )
             x1_opt = 0.0193 * x3_opt
             x2_opt = 0.00954 * x3_opt
             x_opt = np.array([x1_opt, x2_opt, x3_opt, x4_opt], dtype=np.float64)
@@ -386,6 +391,10 @@ class MultiObjectiveProblem(ABC):
     def pareto_front(self, n_points: int = 200) -> np.ndarray:
         """Return reference Pareto front of shape (n_points, n_obj)."""
 
+    def reference_hypervolume(self) -> float:
+        """Return high-precision reference hypervolume w.r.t. self.ref_point."""
+        return compute_hypervolume(self.pareto_front(n_points=2000), self.ref_point)
+
 
 class ChemicalReactionKineticsMOO(MultiObjectiveProblem):
     """Peroxone (O3/H2O2) Advanced Oxidation Process (AOP) Reaction Kinetics MOO.
@@ -418,6 +427,7 @@ class ChemicalReactionKineticsMOO(MultiObjectiveProblem):
     """
 
     _CLASS_PF_CACHE: Dict[Tuple[bool, int], np.ndarray] = {}
+    _CLASS_DENSE_PF_CACHE: Dict[bool, np.ndarray] = {}
 
     def __init__(self) -> None:
         super().__init__(
@@ -530,7 +540,26 @@ class ChemicalReactionKineticsMOO(MultiObjectiveProblem):
         G = np.column_stack([g1, g2, g3])
         return F, G
 
-    def _compute_grid_pf(self, enforce_bromate: bool, n_points: int) -> np.ndarray:
+    @staticmethod
+    def _nd_filter_2d(
+        X_in: np.ndarray,
+        F_in: np.ndarray,
+        tol: float = 1e-12,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Extract strictly non-dominated 2D front sorted by (f1, f2) via lexsort."""
+        order = np.lexsort((F_in[:, 1], F_in[:, 0]))
+        F_sorted = F_in[order]
+        X_sorted = X_in[order]
+        keep = [0]
+        min_f2 = F_sorted[0, 1]
+        for idx in range(1, len(F_sorted)):
+            if F_sorted[idx, 1] < min_f2 - tol:
+                keep.append(idx)
+                min_f2 = F_sorted[idx, 1]
+        return X_sorted[keep], F_sorted[keep]
+
+    def _compute_dense_pf(self, enforce_bromate: bool) -> np.ndarray:
+        """Compute high-precision feasible Pareto front via grid + chained refinement + SLSQP."""
         ph_grid = np.linspace(self.lb[0], self.ub[0], 30)
         o3_grid = np.linspace(self.lb[1], self.ub[1], 42)
         r_grid = np.linspace(self.lb[2], self.ub[2], 32)
@@ -543,64 +572,143 @@ class ChemicalReactionKineticsMOO(MultiObjectiveProblem):
             mask = np.all(G <= 0.0, axis=1)
         else:
             mask = (G[:, 1] <= 0.0) & (G[:, 2] <= 0.0)
-        X_feas = X_grid[mask]
-        F_feas = F[mask]
+        X_nd, F_nd = self._nd_filter_2d(X_grid[mask], F[mask], tol=1e-12)
 
-        order = np.argsort(F_feas[:, 0])
-        F_sorted = F_feas[order]
-        X_sorted = X_feas[order]
-        keep = [0]
-        min_f2 = F_sorted[0, 1]
-        for idx in range(1, len(F_sorted)):
-            if F_sorted[idx, 1] < min_f2 - 1e-7:
-                keep.append(idx)
-                min_f2 = F_sorted[idx, 1]
-
-        # Local sub-grid coordinate refinement around non-dominated seeds
-        X_seeds = X_sorted[keep]
+        # Chained multi-scale local refinement around evolving non-dominated seeds
         rng = np.random.default_rng(12345)
         span = self.ub - self.lb
-        X_local_list = [X_seeds]
-        for scale in (0.025, 0.008, 0.002):
-            noise = rng.normal(0.0, scale, size=(24, len(X_seeds), self.dim)) * span
-            X_pert = np.clip(X_seeds[np.newaxis, :, :] + noise, self.lb, self.ub).reshape(-1, self.dim)
-            X_local_list.append(X_pert)
-        X_ref = np.vstack(X_local_list)
-        F_ref, G_ref = self._evaluate_batch(X_ref)
-        ref_mask = np.all(G_ref <= 0.0, axis=1) if enforce_bromate else ((G_ref[:, 1] <= 0.0) & (G_ref[:, 2] <= 0.0))
-        F_cand = np.vstack([F_sorted[keep], F_ref[ref_mask]])
+        for scale in (0.025, 0.010, 0.004, 0.0015, 0.0005):
+            if len(X_nd) > 600:
+                sel_s = np.linspace(0, len(X_nd) - 1, 600, dtype=int)
+                X_seed_round = X_nd[sel_s]
+            else:
+                X_seed_round = X_nd
+            noise = rng.normal(0.0, scale, size=(16, len(X_seed_round), self.dim)) * span
+            X_pert = np.clip(
+                X_seed_round[np.newaxis, :, :] + noise, self.lb, self.ub
+            ).reshape(-1, self.dim)
+            F_ref, G_ref = self._evaluate_batch(X_pert)
+            ref_mask = (
+                np.all(G_ref <= 0.0, axis=1)
+                if enforce_bromate
+                else ((G_ref[:, 1] <= 0.0) & (G_ref[:, 2] <= 0.0))
+            )
+            if np.any(ref_mask):
+                X_nd, F_nd = self._nd_filter_2d(
+                    np.vstack([X_nd, X_pert[ref_mask]]),
+                    np.vstack([F_nd, F_ref[ref_mask]]),
+                    tol=1e-12,
+                )
 
-        ord2 = np.argsort(F_cand[:, 0])
-        F_c_sorted = F_cand[ord2]
-        keep2 = [0]
-        mf2 = F_c_sorted[0, 1]
-        for idx in range(1, len(F_c_sorted)):
-            if F_c_sorted[idx, 1] < mf2 - 1e-8:
-                keep2.append(idx)
-                mf2 = F_c_sorted[idx, 1]
-        pf = F_c_sorted[keep2]
+        # SLSQP epsilon-constraint polish along the front to tighten KKT boundary
+        bounds = list(zip(self.lb, self.ub))
+        n_slsqp = min(50, len(X_nd))
+        slsqp_idxs = np.linspace(0, len(X_nd) - 1, n_slsqp, dtype=int)
+        X_slsqp = []
+        F_slsqp = []
 
-        f1_interp = np.linspace(pf[0, 0], pf[-1, 0], n_points)
-        f2_interp = np.interp(f1_interp, pf[:, 0], pf[:, 1])
-        return np.column_stack([f1_interp, f2_interp])
+        def _feas_ineq(x: np.ndarray) -> np.ndarray:
+            _, g = self.evaluate(x)
+            return -g if enforce_bromate else -g[1:]
+
+        for idx in slsqp_idxs:
+            x0 = X_nd[idx]
+            f1_cap = float(F_nd[idx, 0])
+            cons = [
+                {"type": "ineq", "fun": lambda x, cap=f1_cap: cap - float(self.evaluate(x)[0][0])},
+                {"type": "ineq", "fun": _feas_ineq},
+            ]
+            res = minimize(
+                lambda x: float(self.evaluate(x)[0][1]),
+                x0,
+                method="SLSQP",
+                bounds=bounds,
+                constraints=cons,
+                options={"maxiter": 35, "ftol": 1e-10},
+            )
+            xc = np.clip(res.x, self.lb, self.ub)
+            fc, gc = self.evaluate(xc)
+            is_ok = bool(np.all(gc <= 0.0)) if enforce_bromate else bool(gc[1] <= 0.0 and gc[2] <= 0.0)
+            if is_ok:
+                X_slsqp.append(xc)
+                F_slsqp.append(fc)
+
+        # Tighten left extreme (minimum residual f1)
+        res_left = minimize(
+            lambda x: float(self.evaluate(x)[0][0]),
+            X_nd[0],
+            method="SLSQP",
+            bounds=bounds,
+            constraints=[{"type": "ineq", "fun": _feas_ineq}],
+            options={"maxiter": 50, "ftol": 1e-10},
+        )
+        xl = np.clip(res_left.x, self.lb, self.ub)
+        fl, gl = self.evaluate(xl)
+        if (bool(np.all(gl <= 0.0)) if enforce_bromate else bool(gl[1] <= 0.0 and gl[2] <= 0.0)):
+            X_slsqp.append(xl)
+            F_slsqp.append(fl)
+
+        if X_slsqp:
+            X_nd, F_nd = self._nd_filter_2d(
+                np.vstack([X_nd, np.asarray(X_slsqp, dtype=np.float64)]),
+                np.vstack([F_nd, np.asarray(F_slsqp, dtype=np.float64)]),
+                tol=1e-12,
+            )
+
+        return F_nd
+
+    def _get_dense_pf(self, enforce_bromate: bool) -> np.ndarray:
+        key = bool(enforce_bromate)
+        if key not in ChemicalReactionKineticsMOO._CLASS_DENSE_PF_CACHE:
+            ChemicalReactionKineticsMOO._CLASS_DENSE_PF_CACHE[key] = self._compute_dense_pf(
+                enforce_bromate=key
+            )
+        return ChemicalReactionKineticsMOO._CLASS_DENSE_PF_CACHE[key]
+
+    @staticmethod
+    def _subsample_pf(pf_dense: np.ndarray, n_points: int) -> np.ndarray:
+        """Select n_points exact feasible points evenly distributed along arc length (no chord interp)."""
+        n_points = int(n_points)
+        if n_points <= 0:
+            raise ValueError(f"n_points must be positive, got {n_points}.")
+        if len(pf_dense) <= n_points:
+            return pf_dense.copy()
+        f_min = np.min(pf_dense, axis=0)
+        f_span = np.maximum(np.max(pf_dense, axis=0) - f_min, 1e-12)
+        norm_pf = (pf_dense - f_min) / f_span
+        seg = np.linalg.norm(np.diff(norm_pf, axis=0), axis=1)
+        cum = np.concatenate([[0.0], np.cumsum(seg)])
+        targets = np.linspace(0.0, cum[-1], n_points)
+        raw_idx = np.clip(np.searchsorted(cum, targets), 0, len(pf_dense) - 1)
+        picked = np.empty(n_points, dtype=int)
+        picked[0] = 0
+        for i in range(1, n_points - 1):
+            lo_allowed = picked[i - 1] + 1
+            hi_allowed = len(pf_dense) - (n_points - i)
+            picked[i] = int(np.clip(raw_idx[i], lo_allowed, hi_allowed))
+        if n_points > 1:
+            picked[-1] = len(pf_dense) - 1
+        return pf_dense[picked].copy()
 
     def pareto_front(self, n_points: int = 200) -> np.ndarray:
         """Compute high-density constrained reference Pareto front ([BrO3-] <= 10 ug/L)."""
         key = (True, int(n_points))
         if key not in ChemicalReactionKineticsMOO._CLASS_PF_CACHE:
-            ChemicalReactionKineticsMOO._CLASS_PF_CACHE[key] = self._compute_grid_pf(
-                enforce_bromate=True, n_points=n_points
-            )
-        return ChemicalReactionKineticsMOO._CLASS_PF_CACHE[key]
+            dense = self._get_dense_pf(enforce_bromate=True)
+            ChemicalReactionKineticsMOO._CLASS_PF_CACHE[key] = self._subsample_pf(dense, n_points)
+        return ChemicalReactionKineticsMOO._CLASS_PF_CACHE[key].copy()
 
     def unconstrained_pareto_front(self, n_points: int = 200) -> np.ndarray:
         """Compute reference Pareto front ignoring the bromate regulatory limit."""
         key = (False, int(n_points))
         if key not in ChemicalReactionKineticsMOO._CLASS_PF_CACHE:
-            ChemicalReactionKineticsMOO._CLASS_PF_CACHE[key] = self._compute_grid_pf(
-                enforce_bromate=False, n_points=n_points
-            )
-        return ChemicalReactionKineticsMOO._CLASS_PF_CACHE[key]
+            dense = self._get_dense_pf(enforce_bromate=False)
+            ChemicalReactionKineticsMOO._CLASS_PF_CACHE[key] = self._subsample_pf(dense, n_points)
+        return ChemicalReactionKineticsMOO._CLASS_PF_CACHE[key].copy()
+
+    def reference_hypervolume(self) -> float:
+        """Return exact HV of the full SLSQP-refined feasible reference front."""
+        return compute_hypervolume(self._get_dense_pf(enforce_bromate=True), self.ref_point)
 
 
 AOPOzonationKineticsMOO = ChemicalReactionKineticsMOO
@@ -634,6 +742,11 @@ class ZDT1(MultiObjectiveProblem):
         f2 = 1.0 - np.sqrt(f1)
         return np.column_stack([f1, f2])
 
+    def reference_hypervolume(self) -> float:
+        if self.ref_point[0] >= 1.0 and self.ref_point[1] >= 1.0:
+            return float(self.ref_point[0] * self.ref_point[1] - 1.0 / 3.0)
+        return compute_hypervolume(self.pareto_front(n_points=5000), self.ref_point)
+
 
 class ZDT2(MultiObjectiveProblem):
     """ZDT2 Bi-Objective Benchmark with Non-Convex (Concave) Pareto Front."""
@@ -663,6 +776,11 @@ class ZDT2(MultiObjectiveProblem):
         f2 = 1.0 - f1 ** 2
         return np.column_stack([f1, f2])
 
+    def reference_hypervolume(self) -> float:
+        if self.ref_point[0] >= 1.0 and self.ref_point[1] >= 1.0:
+            return float(self.ref_point[0] * self.ref_point[1] - 2.0 / 3.0)
+        return compute_hypervolume(self.pareto_front(n_points=5000), self.ref_point)
+
 
 class ZDT3(MultiObjectiveProblem):
     """ZDT3 Bi-Objective Benchmark with Disconnected Pareto Front."""
@@ -689,7 +807,8 @@ class ZDT3(MultiObjectiveProblem):
         return F, G
 
     def pareto_front(self, n_points: int = 300) -> np.ndarray:
-        f1_dense = np.linspace(0.0, 1.0, 5000)
+        dense_n = max(20000, 10 * int(n_points))
+        f1_dense = np.linspace(0.0, 1.0, dense_n)
         f2_dense = 1.0 - np.sqrt(f1_dense) - f1_dense * np.sin(10.0 * np.pi * f1_dense)
         keep = [0]
         min_f2 = f2_dense[0]
@@ -698,8 +817,13 @@ class ZDT3(MultiObjectiveProblem):
                 keep.append(idx)
                 min_f2 = f2_dense[idx]
         pf = np.column_stack([f1_dense[keep], f2_dense[keep]])
+        if len(pf) <= n_points:
+            return pf
         indices = np.linspace(0, len(pf) - 1, n_points, dtype=int)
         return pf[indices]
+
+    def reference_hypervolume(self) -> float:
+        return compute_hypervolume(self.pareto_front(n_points=4000), self.ref_point)
 
 
 class OSY(MultiObjectiveProblem):
@@ -774,7 +898,7 @@ class OSY(MultiObjectiveProblem):
         X_all = np.vstack([X_ab, X_bc, X_cd, X_de, X_ef])
         F_all, G_all = self._evaluate_batch(X_all)
         F_feas = F_all[np.all(G_all <= 1e-12, axis=1)]
-        order = np.argsort(F_feas[:, 0])
+        order = np.lexsort((F_feas[:, 1], F_feas[:, 0]))
         F_sorted = F_feas[order]
         keep = [0]
         min_f2 = F_sorted[0, 1]
@@ -829,6 +953,38 @@ class ShiftedRotatedZDT1(MultiObjectiveProblem):
         f1 = np.linspace(0.0, 1.0, n_points)
         f2 = 1.0 - np.sqrt(f1)
         return np.column_stack([f1, f2])
+
+    def reference_hypervolume(self) -> float:
+        if self.ref_point[0] >= 1.0 and self.ref_point[1] >= 1.0:
+            return float(self.ref_point[0] * self.ref_point[1] - 1.0 / 3.0)
+        return compute_hypervolume(self.pareto_front(n_points=5000), self.ref_point)
+
+
+def build_moo_benchmark(name: str) -> MultiObjectiveProblem:
+    """Build canonical benchmark MOO instance used across scripts and tests."""
+    key = name.strip().lower().replace("-", "_").replace(" ", "_")
+    if key == "zdt1":
+        return ZDT1(dim=8)
+    if key == "zdt2":
+        return ZDT2(dim=8)
+    if key == "zdt3":
+        return ZDT3(dim=8)
+    if key == "shifted_rotated_zdt1":
+        return ShiftedRotatedZDT1(dim=8, center=0.35, rotation_seed=2026)
+    if key in ("aop_ozonation", "aop_ozonation_kinetics_moo", "chemical_reaction"):
+        return AOPOzonationKineticsMOO()
+    if key == "osy":
+        return OSY()
+    raise ValueError(f"Unknown MOO benchmark: '{name}'")
+
+
+def reference_front_and_hv(
+    name: str,
+    n_points: int = 1000,
+) -> Tuple[np.ndarray, float]:
+    """Return high-density reference Pareto front (for IGD) and exact/high-precision HV."""
+    prob = build_moo_benchmark(name)
+    return prob.pareto_front(n_points=n_points), prob.reference_hypervolume()
 
 
 def get_problem(name: str):

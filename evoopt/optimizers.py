@@ -163,9 +163,69 @@ def _archive_history_f(
     """Scale-invariant trajectory objective following Deb's worst-objective offset when infeasible."""
     if is_feasible:
         return float(f_best)
-    f_worst = float(np.max(f_all))
-    f_scale = max(float(np.percentile(np.abs(f_all), 75)), 1e-6)
+    f_fin = f_all[np.isfinite(f_all)]
+    if len(f_fin) == 0:
+        return float("inf")
+    f_worst = float(np.max(f_fin))
+    f_scale = max(float(np.percentile(np.abs(f_fin), 75)), 1e-6)
     return f_worst + f_scale * (1.0 + float(cv_best))
+
+
+class _IncrementalBestTracker:
+    """O(batch) incremental tracker for feasible-first single-objective incumbent."""
+
+    def __init__(self) -> None:
+        self.has_feas: bool = False
+        self.best_f: float = float("inf")
+        self.best_cv: float = float("inf")
+        self.f_max: float = float("-inf")
+        self._f_chunks: List[np.ndarray] = []
+
+    def update(self, f_batch: np.ndarray, G_batch: np.ndarray) -> Tuple[float, float]:
+        f_arr = np.asarray(f_batch, dtype=np.float64)
+        cv_arr = compute_cv(G_batch)
+        fin_f = f_arr[np.isfinite(f_arr)]
+        if len(fin_f) > 0:
+            self.f_max = max(self.f_max, float(np.max(fin_f)))
+        if not self.has_feas:
+            self._f_chunks.append(f_arr)
+
+        feas_mask = (cv_arr <= 0.0) & np.isfinite(f_arr)
+        if np.any(feas_mask):
+            f_min_batch = float(np.min(f_arr[feas_mask]))
+            if (not self.has_feas) or (f_min_batch < self.best_f):
+                self.has_feas = True
+                self.best_f = f_min_batch
+                self.best_cv = 0.0
+                self._f_chunks.clear()
+        elif not self.has_feas:
+            idx = int(np.lexsort((np.where(np.isfinite(f_arr), f_arr, np.inf), cv_arr))[0])
+            cv_cand = float(cv_arr[idx])
+            f_cand = float(f_arr[idx])
+            if cv_cand < self.best_cv or (cv_cand == self.best_cv and f_cand < self.best_f):
+                self.best_cv = cv_cand
+                self.best_f = f_cand
+
+        if self.has_feas:
+            return float(self.best_f), 0.0
+        f_all_so_far = np.concatenate(self._f_chunks)
+        return _archive_history_f(f_all_so_far, self.best_f, self.best_cv, False), float(self.best_cv)
+
+
+def _update_incremental_pf(
+    F_pf: Optional[np.ndarray],
+    F_batch: np.ndarray,
+    G_batch: np.ndarray,
+) -> Optional[np.ndarray]:
+    """Incrementally maintain the feasible non-dominated objective front."""
+    cv = compute_cv(G_batch)
+    feas = (cv <= 0.0) & np.all(np.isfinite(F_batch), axis=1)
+    if not np.any(feas):
+        return F_pf
+    F_new_feas = F_batch[feas]
+    combined = F_new_feas if F_pf is None else np.vstack([F_pf, F_new_feas])
+    nd = is_pareto_efficient(combined)
+    return combined[nd]
 
 
 class HEOA:
@@ -189,6 +249,10 @@ class HEOA:
     ) -> None:
         self.pop_size = int(pop_size)
         self.max_evals = int(max_evals)
+        if self.pop_size < 2:
+            raise ValueError(f"HEOA requires pop_size >= 2, got {self.pop_size}.")
+        if self.max_evals < 2:
+            raise ValueError(f"HEOA requires max_evals >= 2, got {self.max_evals}.")
         self.exploration_ratio = float(exploration_ratio)
         self.leader_ratio = float(leader_ratio)
         self.explorer_ratio = float(explorer_ratio)
@@ -218,10 +282,11 @@ class HEOA:
         eval_f_list = [f.copy()]
         eval_G_list = [G.copy()]
 
-        _, f_best_cur, _, cv_best_cur, is_feas_cur = _select_best_archive_solution(X, f, G)
+        tracker = _IncrementalBestTracker()
+        hf0, hcv0 = tracker.update(f, G)
         history_evals = [n_evals]
-        history_f = [_archive_history_f(f, f_best_cur, cv_best_cur, is_feas_cur)]
-        history_cv = [cv_best_cur]
+        history_f = [hf0]
+        history_cv = [hcv0]
 
         snapshots: Dict[int, np.ndarray] = {0: X.copy()}
         total_gens = max(1, (self.max_evals - n_init) // n_init)
@@ -322,13 +387,10 @@ class HEOA:
             if gen in snap_gens:
                 snapshots[gen] = X.copy()
 
-            X_arch = np.vstack(eval_X_list)
-            f_arch = np.concatenate(eval_f_list)
-            G_arch = np.vstack(eval_G_list)
-            _, f_b, _, cv_b, is_feas = _select_best_archive_solution(X_arch, f_arch, G_arch)
+            hf_cur, hcv_cur = tracker.update(f_new, G_new)
             history_evals.append(n_evals)
-            history_f.append(_archive_history_f(f_arch, f_b, cv_b, is_feas))
-            history_cv.append(cv_b)
+            history_f.append(hf_cur)
+            history_cv.append(hcv_cur)
 
         snapshots[gen] = X.copy()
         X_all = np.vstack(eval_X_list)
@@ -372,6 +434,10 @@ class DifferentialEvolution:
     ) -> None:
         self.pop_size = int(pop_size)
         self.max_evals = int(max_evals)
+        if self.pop_size < 4:
+            raise ValueError(f"DifferentialEvolution requires pop_size >= 4, got {self.pop_size}.")
+        if self.max_evals < 4:
+            raise ValueError(f"DifferentialEvolution requires max_evals >= 4, got {self.max_evals}.")
         self.F = float(F)
         self.CR = float(CR)
         self.adaptive = bool(adaptive)
@@ -396,10 +462,11 @@ class DifferentialEvolution:
         eval_f_list = [f.copy()]
         eval_G_list = [G.copy()]
 
-        _, f_b, _, cv_b, is_feas = _select_best_archive_solution(X, f, G)
+        tracker = _IncrementalBestTracker()
+        hf0, hcv0 = tracker.update(f, G)
         history_evals = [n_evals]
-        history_f = [_archive_history_f(f, f_b, cv_b, is_feas)]
-        history_cv = [cv_b]
+        history_f = [hf0]
+        history_cv = [hcv0]
 
         mu_F = self.F
         mu_CR = self.CR
@@ -459,13 +526,10 @@ class DifferentialEvolution:
                 mu_F = 0.85 * mu_F + 0.15 * lehmer_F
                 mu_CR = 0.85 * mu_CR + 0.15 * float(np.mean(succ_CR))
 
-            X_arch = np.vstack(eval_X_list)
-            f_arch = np.concatenate(eval_f_list)
-            G_arch = np.vstack(eval_G_list)
-            _, f_b, _, cv_b, is_feas = _select_best_archive_solution(X_arch, f_arch, G_arch)
+            hf_cur, hcv_cur = tracker.update(f_u, G_u)
             history_evals.append(n_evals)
-            history_f.append(_archive_history_f(f_arch, f_b, cv_b, is_feas))
-            history_cv.append(cv_b)
+            history_f.append(hf_cur)
+            history_cv.append(hcv_cur)
 
         X_all = np.vstack(eval_X_list)
         f_all = np.concatenate(eval_f_list)
@@ -509,6 +573,10 @@ class ParticleSwarmOptimization:
     ) -> None:
         self.pop_size = int(pop_size)
         self.max_evals = int(max_evals)
+        if self.pop_size < 1:
+            raise ValueError(f"PSO requires pop_size >= 1, got {self.pop_size}.")
+        if self.max_evals < 1:
+            raise ValueError(f"PSO requires max_evals >= 1, got {self.max_evals}.")
         self.w = float(w)
         self.w_max = w_max
         self.w_min = w_min
@@ -547,10 +615,11 @@ class ParticleSwarmOptimization:
         eval_f_list = [f.copy()]
         eval_G_list = [G.copy()]
 
-        _, f_b, _, cv_b, is_feas = _select_best_archive_solution(X, f, G)
+        tracker = _IncrementalBestTracker()
+        hf0, hcv0 = tracker.update(f, G)
         history_evals = [n_evals]
-        history_f = [_archive_history_f(f, f_b, cv_b, is_feas)]
-        history_cv = [cv_b]
+        history_f = [hf0]
+        history_cv = [hcv0]
 
         while n_evals < self.max_evals:
             batch = min(n_init, self.max_evals - n_evals)
@@ -597,13 +666,10 @@ class ParticleSwarmOptimization:
                         gbest_f = float(f_cur[i])
                         gbest_G = G_cur[i].copy()
 
-            X_arch = np.vstack(eval_X_list)
-            f_arch = np.concatenate(eval_f_list)
-            G_arch = np.vstack(eval_G_list)
-            _, f_b, _, cv_b, is_feas = _select_best_archive_solution(X_arch, f_arch, G_arch)
+            hf_cur, hcv_cur = tracker.update(f_cur, G_cur)
             history_evals.append(n_evals)
-            history_f.append(_archive_history_f(f_arch, f_b, cv_b, is_feas))
-            history_cv.append(cv_b)
+            history_f.append(hf_cur)
+            history_cv.append(hcv_cur)
 
         X_all = np.vstack(eval_X_list)
         f_all = np.concatenate(eval_f_list)
@@ -657,25 +723,35 @@ def fast_non_dominated_sort(
     F: np.ndarray,
     G: Optional[np.ndarray] = None,
 ) -> List[List[int]]:
-    """Vectorized Fast Constrained Non-Dominated Sorting (Deb et al., IEEE TEVC 2002)."""
+    """Vectorized Fast Constrained Non-Dominated Sorting (Deb et al., IEEE TEVC 2002).
+
+    Non-finite (NaN/Inf) objective or constraint rows are strictly dominated by all
+    finite rows so they can never pollute Front 0.
+    """
     F_arr = np.asarray(F, dtype=np.float64)
+    if F_arr.ndim != 2:
+        raise ValueError(f"fast_non_dominated_sort requires 2D array (N, M), got shape {F_arr.shape}.")
     n_pop = len(F_arr)
     if n_pop == 0:
         return []
     cv = np.zeros(n_pop, dtype=np.float64) if G is None else compute_cv(G)
-    feas = cv <= 0.0
+    valid = np.all(np.isfinite(F_arr), axis=1) & np.isfinite(cv)
+    feas = valid & (cv <= 0.0)
+    infeas_valid = valid & (~feas)
 
+    F_safe = np.where(np.isfinite(F_arr), F_arr, np.inf)
     # dom[p, q] is True iff individual p constrained-dominates individual q
-    f_leq = np.all(F_arr[:, np.newaxis, :] <= F_arr[np.newaxis, :, :], axis=-1)
-    f_lt = np.any(F_arr[:, np.newaxis, :] < F_arr[np.newaxis, :, :], axis=-1)
+    f_leq = np.all(F_safe[:, np.newaxis, :] <= F_safe[np.newaxis, :, :], axis=-1)
+    f_lt = np.any(F_safe[:, np.newaxis, :] < F_safe[np.newaxis, :, :], axis=-1)
     dom_both_feas = feas[:, np.newaxis] & feas[np.newaxis, :] & f_leq & f_lt
-    dom_feas_infeas = feas[:, np.newaxis] & (~feas[np.newaxis, :])
+    dom_feas_infeas = feas[:, np.newaxis] & infeas_valid[np.newaxis, :]
     dom_both_infeas = (
-        (~feas[:, np.newaxis])
-        & (~feas[np.newaxis, :])
+        infeas_valid[:, np.newaxis]
+        & infeas_valid[np.newaxis, :]
         & (cv[:, np.newaxis] < cv[np.newaxis, :])
     )
-    dom = dom_both_feas | dom_feas_infeas | dom_both_infeas
+    dom_valid_invalid = valid[:, np.newaxis] & (~valid[np.newaxis, :])
+    dom = dom_both_feas | dom_feas_infeas | dom_both_infeas | dom_valid_invalid
     np.fill_diagonal(dom, False)
 
     domination_counts = np.sum(dom, axis=0)
@@ -695,27 +771,47 @@ def fast_non_dominated_sort(
 
 
 def calculate_crowding_distance(F: np.ndarray, front: List[int]) -> np.ndarray:
-    """Compute NSGA-II crowding distance for indices in `front`."""
+    """Compute NSGA-II crowding distance for indices in `front`, zeroing exact duplicates."""
     k = len(front)
     if k == 0:
         return np.zeros(0, dtype=np.float64)
-    if k <= 2:
-        return np.full(k, np.inf, dtype=np.float64)
 
-    F_sub = F[front]
-    n_obj = F_sub.shape[1]
+    F_sub = np.asarray(F, dtype=np.float64)[front]
     distances = np.zeros(k, dtype=np.float64)
 
+    # Keep one unique finite representative per distinct objective vector; duplicates get 0.0
+    unique_reps: List[int] = []
+    for idx in range(k):
+        row = F_sub[idx]
+        if not np.all(np.isfinite(row)):
+            continue
+        if not any(np.all(np.abs(row - F_sub[r]) <= 1e-12) for r in unique_reps):
+            unique_reps.append(idx)
+
+    n_uniq = len(unique_reps)
+    if n_uniq == 0:
+        return distances
+    if n_uniq <= 2:
+        for idx in unique_reps:
+            distances[idx] = np.inf
+        return distances
+
+    F_uniq = F_sub[unique_reps]
+    n_obj = F_uniq.shape[1]
+    uniq_dist = np.zeros(n_uniq, dtype=np.float64)
+
     for m in range(n_obj):
-        order = np.argsort(F_sub[:, m])
-        distances[order[0]] = np.inf
-        distances[order[-1]] = np.inf
-        f_span = float(F_sub[order[-1], m] - F_sub[order[0], m])
+        order = np.argsort(F_uniq[:, m], kind="mergesort")
+        uniq_dist[order[0]] = np.inf
+        uniq_dist[order[-1]] = np.inf
+        f_span = float(F_uniq[order[-1], m] - F_uniq[order[0], m])
         if f_span > 1e-12:
-            distances[order[1:-1]] += (
-                F_sub[order[2:], m] - F_sub[order[:-2], m]
+            uniq_dist[order[1:-1]] += (
+                F_uniq[order[2:], m] - F_uniq[order[:-2], m]
             ) / f_span
 
+    for u_i, orig_i in enumerate(unique_reps):
+        distances[orig_i] = uniq_dist[u_i]
     return distances
 
 
@@ -729,33 +825,35 @@ def sbx_crossover(
     prob_c: float = 0.90,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Simulated Binary Crossover (SBX) respecting box bounds."""
+    p1_c = np.clip(np.asarray(p1, dtype=np.float64), lb, ub)
+    p2_c = np.clip(np.asarray(p2, dtype=np.float64), lb, ub)
     if rng.random() > prob_c:
-        return p1.copy(), p2.copy()
+        return p1_c.copy(), p2_c.copy()
 
     dim = len(lb)
-    c1 = p1.copy()
-    c2 = p2.copy()
+    c1 = p1_c.copy()
+    c2 = p2_c.copy()
     for j in range(dim):
-        if rng.random() <= 0.5 and abs(p1[j] - p2[j]) > 1e-14:
-            y1 = min(p1[j], p2[j])
-            y2 = max(p1[j], p2[j])
+        if rng.random() <= 0.5 and abs(p1_c[j] - p2_c[j]) > 1e-14:
+            y1 = min(p1_c[j], p2_c[j])
+            y2 = max(p1_c[j], p2_c[j])
             yl, yu = lb[j], ub[j]
-            rand_u = rng.random()
+            rand_u = float(np.clip(rng.random(), 0.0, 1.0 - 1e-15))
 
-            beta = 1.0 + (2.0 * (y1 - yl) / (y2 - y1))
+            beta = max(1.0, 1.0 + (2.0 * (y1 - yl) / (y2 - y1)))
             alpha = 2.0 - beta ** (-(eta_c + 1.0))
             if rand_u <= (1.0 / alpha):
-                betaq = (rand_u * alpha) ** (1.0 / (eta_c + 1.0))
+                betaq = max(0.0, rand_u * alpha) ** (1.0 / (eta_c + 1.0))
             else:
-                betaq = (1.0 / (2.0 - rand_u * alpha)) ** (1.0 / (eta_c + 1.0))
+                betaq = (1.0 / max(1e-15, 2.0 - rand_u * alpha)) ** (1.0 / (eta_c + 1.0))
             ch1 = 0.5 * ((y1 + y2) - betaq * (y2 - y1))
 
-            beta = 1.0 + (2.0 * (yu - y2) / (y2 - y1))
+            beta = max(1.0, 1.0 + (2.0 * (yu - y2) / (y2 - y1)))
             alpha = 2.0 - beta ** (-(eta_c + 1.0))
             if rand_u <= (1.0 / alpha):
-                betaq = (rand_u * alpha) ** (1.0 / (eta_c + 1.0))
+                betaq = max(0.0, rand_u * alpha) ** (1.0 / (eta_c + 1.0))
             else:
-                betaq = (1.0 / (2.0 - rand_u * alpha)) ** (1.0 / (eta_c + 1.0))
+                betaq = (1.0 / max(1e-15, 2.0 - rand_u * alpha)) ** (1.0 / (eta_c + 1.0))
             ch2 = 0.5 * ((y1 + y2) + betaq * (y2 - y1))
 
             ch1 = float(np.clip(ch1, yl, yu))
@@ -778,24 +876,24 @@ def polynomial_mutation(
     """Polynomial Mutation (PM) respecting box bounds."""
     dim = len(lb)
     pm = (1.0 / dim) if prob_m is None else prob_m
-    y = x.copy()
+    y = np.clip(np.asarray(x, dtype=np.float64), lb, ub)
     for j in range(dim):
         if rng.random() <= pm:
             yl, yu = lb[j], ub[j]
             span = yu - yl
             if span <= 1e-14:
                 continue
-            delta1 = (y[j] - yl) / span
-            delta2 = (yu - y[j]) / span
+            delta1 = float(np.clip((y[j] - yl) / span, 0.0, 1.0))
+            delta2 = float(np.clip((yu - y[j]) / span, 0.0, 1.0))
             rnd = rng.random()
             mut_pow = 1.0 / (eta_m + 1.0)
             if rnd <= 0.5:
-                xy = 1.0 - delta1
-                val = 2.0 * rnd + (1.0 - 2.0 * rnd) * (xy ** (eta_m + 1.0))
+                xy = max(0.0, 1.0 - delta1)
+                val = max(0.0, 2.0 * rnd + (1.0 - 2.0 * rnd) * (xy ** (eta_m + 1.0)))
                 deltaq = (val ** mut_pow) - 1.0
             else:
-                xy = 1.0 - delta2
-                val = 2.0 * (1.0 - rnd) + 2.0 * (rnd - 0.5) * (xy ** (eta_m + 1.0))
+                xy = max(0.0, 1.0 - delta2)
+                val = max(0.0, 2.0 * (1.0 - rnd) + 2.0 * (rnd - 0.5) * (xy ** (eta_m + 1.0)))
                 deltaq = 1.0 - (val ** mut_pow)
             y[j] = float(np.clip(y[j] + deltaq * span, yl, yu))
     return y
@@ -839,6 +937,10 @@ class NSGA2:
     ) -> None:
         self.pop_size = int(pop_size)
         self.max_evals = int(max_evals)
+        if self.pop_size < 2:
+            raise ValueError(f"NSGA2 requires pop_size >= 2, got {self.pop_size}.")
+        if self.max_evals < 2:
+            raise ValueError(f"NSGA2 requires max_evals >= 2, got {self.max_evals}.")
         self.eta_c = float(eta_c)
         self.eta_m = float(eta_m)
         self.crossover_prob = float(crossover_prob)
@@ -853,6 +955,10 @@ class NSGA2:
         rng = np.random.default_rng(self.seed)
         lb, ub = problem.lb, problem.ub
         dim = problem.dim
+        span = np.maximum(ub - lb, 1e-12)
+
+        def _x_key(vec: np.ndarray) -> Tuple[float, ...]:
+            return tuple(np.round((vec - lb) / span, 9).tolist())
 
         n_pop = min(self.pop_size, self.max_evals)
         X = rng.uniform(lb, ub, size=(n_pop, dim))
@@ -863,18 +969,64 @@ class NSGA2:
         F, G = problem.evaluate(X)
         n_evals = n_pop
 
+        seen_keys = {_x_key(row) for row in X}
+
         eval_X_list = [X.copy()]
         eval_F_list = [F.copy()]
         eval_G_list = [G.copy()]
 
+        F_pf_inc: Optional[np.ndarray] = None
         history_evals = [n_evals]
         if track_hv:
-            _, F_p0, _ = _extract_feasible_pareto(X, F, G)
-            cv0 = compute_cv(G)
-            hv0 = compute_hypervolume(F_p0, problem.ref_point) if np.any(cv0 <= 0.0) else 0.0
+            F_pf_inc = _update_incremental_pf(None, F, G)
+            hv0 = (
+                compute_hypervolume(F_pf_inc, problem.ref_point)
+                if F_pf_inc is not None
+                else 0.0
+            )
             history_hv = [hv0]
         else:
             history_hv = [0.0]
+
+        def _tournament(rank_arr: np.ndarray, crowd_arr: np.ndarray) -> int:
+            i1 = int(rng.integers(0, n_pop))
+            i2 = int(rng.integers(0, n_pop - 1))
+            if i2 >= i1:
+                i2 += 1
+            if rank_arr[i1] < rank_arr[i2]:
+                return i1
+            if rank_arr[i2] < rank_arr[i1]:
+                return i2
+            return i1 if crowd_arr[i1] >= crowd_arr[i2] else i2
+
+        def _dedup_child(cand: np.ndarray) -> np.ndarray:
+            key = _x_key(cand)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                return cand
+            cur = cand
+            for attempt in range(4):
+                cur = polynomial_mutation(
+                    cur,
+                    lb,
+                    ub,
+                    rng,
+                    eta_m=max(5.0, 0.5 * self.eta_m),
+                    prob_m=min(1.0, max(0.5, 2.0 / dim)),
+                )
+                key = _x_key(cur)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    return cur
+                if attempt >= 2:
+                    jitter = rng.normal(0.0, 0.01, size=dim) * span
+                    cur = np.clip(cur + jitter, lb, ub)
+                    key = _x_key(cur)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        return cur
+            seen_keys.add(key)
+            return cur
 
         while n_evals < self.max_evals:
             n_off = min(n_pop, self.max_evals - n_evals)
@@ -889,21 +1041,19 @@ class NSGA2:
 
             offspring_list: List[np.ndarray] = []
             while len(offspring_list) < n_off:
-                # Binary crowded tournament selection
-                parents: List[np.ndarray] = []
-                for _ in range(2):
-                    i1, i2 = rng.integers(0, n_pop, size=2)
-                    if rank_arr[i1] < rank_arr[i2]:
-                        winner = i1
-                    elif rank_arr[i2] < rank_arr[i1]:
-                        winner = i2
-                    else:
-                        winner = i1 if crowd_arr[i1] >= crowd_arr[i2] else i2
-                    parents.append(X[winner])
+                # Binary crowded tournament selection without self-comparisons or identical parents
+                p1_idx = _tournament(rank_arr, crowd_arr)
+                p2_idx = _tournament(rank_arr, crowd_arr)
+                for _ in range(3):
+                    if p2_idx != p1_idx:
+                        break
+                    p2_idx = _tournament(rank_arr, crowd_arr)
+                if p2_idx == p1_idx:
+                    p2_idx = (p1_idx + 1 + int(rng.integers(0, n_pop - 1))) % n_pop
 
                 c1, c2 = sbx_crossover(
-                    parents[0],
-                    parents[1],
+                    X[p1_idx],
+                    X[p2_idx],
                     lb,
                     ub,
                     rng,
@@ -911,9 +1061,11 @@ class NSGA2:
                     prob_c=self.crossover_prob,
                 )
                 c1 = polynomial_mutation(c1, lb, ub, rng, eta_m=self.eta_m)
+                c1 = _dedup_child(c1)
                 offspring_list.append(c1)
                 if len(offspring_list) < n_off:
                     c2 = polynomial_mutation(c2, lb, ub, rng, eta_m=self.eta_m)
+                    c2 = _dedup_child(c2)
                     offspring_list.append(c2)
 
             X_off = np.asarray(offspring_list[:n_off], dtype=np.float64)
@@ -937,7 +1089,7 @@ class NSGA2:
                 else:
                     rem = n_pop - len(next_indices)
                     cd = calculate_crowding_distance(F_comb, front)
-                    top_cd = np.argsort(-cd)[:rem]
+                    top_cd = np.argsort(-cd, kind="mergesort")[:rem]
                     next_indices.extend([front[k] for k in top_cd])
                     break
 
@@ -947,13 +1099,9 @@ class NSGA2:
 
             history_evals.append(n_evals)
             if track_hv:
-                X_arch = np.vstack(eval_X_list)
-                F_arch = np.vstack(eval_F_list)
-                G_arch = np.vstack(eval_G_list)
-                cv_arch = compute_cv(G_arch)
-                if np.any(cv_arch <= 0.0):
-                    _, F_pf, _ = _extract_feasible_pareto(X_arch, F_arch, G_arch)
-                    history_hv.append(compute_hypervolume(F_pf, problem.ref_point))
+                F_pf_inc = _update_incremental_pf(F_pf_inc, F_off, G_off)
+                if F_pf_inc is not None:
+                    history_hv.append(compute_hypervolume(F_pf_inc, problem.ref_point))
                 else:
                     history_hv.append(0.0)
             else:
@@ -994,7 +1142,7 @@ class MOEAD:
         pop_size: int = 80,
         max_evals: int = 3200,
         n_neighbors: int = 15,
-        max_replace: int = 2,
+        max_replace: Optional[int] = None,
         eta_c: float = 20.0,
         eta_m: float = 20.0,
         seed: Optional[int] = None,
@@ -1002,7 +1150,15 @@ class MOEAD:
         self.pop_size = int(pop_size)
         self.max_evals = int(max_evals)
         self.n_neighbors = int(n_neighbors)
-        self.max_replace = int(max_replace)
+        self.max_replace = None if max_replace is None else int(max_replace)
+        if self.pop_size < 2:
+            raise ValueError(f"MOEAD requires pop_size >= 2, got {self.pop_size}.")
+        if self.max_evals < 2:
+            raise ValueError(f"MOEAD requires max_evals >= 2, got {self.max_evals}.")
+        if self.n_neighbors < 2:
+            raise ValueError(f"MOEAD requires n_neighbors >= 2, got {self.n_neighbors}.")
+        if self.max_replace is not None and self.max_replace < 1:
+            raise ValueError(f"MOEAD requires max_replace >= 1, got {self.max_replace}.")
         self.eta_c = float(eta_c)
         self.eta_m = float(eta_m)
         self.seed = seed
@@ -1051,10 +1207,21 @@ class MOEAD:
         eval_F_list = [F.copy()]
         eval_G_list = [G.copy()]
 
+        eff_max_replace = (
+            max(1, min(2, n_pop // 10))
+            if self.max_replace is None
+            else min(self.max_replace, max(1, n_pop))
+        )
+
+        F_pf_inc: Optional[np.ndarray] = None
         history_evals = [n_evals]
-        if track_hv and has_feas_ideal:
-            _, F_p0, _ = _extract_feasible_pareto(X, F, G)
-            history_hv = [compute_hypervolume(F_p0, problem.ref_point)]
+        if track_hv:
+            F_pf_inc = _update_incremental_pf(None, F, G)
+            history_hv = [
+                compute_hypervolume(F_pf_inc, problem.ref_point)
+                if F_pf_inc is not None
+                else 0.0
+            ]
         else:
             history_hv = [0.0]
 
@@ -1078,13 +1245,21 @@ class MOEAD:
                 else:
                     pool = np.arange(n_pop)
                 parent_pools.append(pool)
-                p1_idx, p2_idx = rng.choice(pool, size=2, replace=False)
-                if rng.random() < 0.5:
+                # Exclude current subproblem index i from difference/mating pool to avoid self-degeneracy
+                mate_pool = pool[pool != i]
+                if len(mate_pool) < 2:
+                    mate_pool = np.delete(np.arange(n_pop), i)
+                if len(mate_pool) >= 2:
+                    p1_idx, p2_idx = rng.choice(mate_pool, size=2, replace=False)
+                else:
+                    p1_idx = int(mate_pool[0])
+                    p2_idx = int(i)
+                if rng.random() < 0.5 and len(mate_pool) >= 2:
                     c1 = X[i] + 0.5 * (X[p1_idx] - X[p2_idx])
                     c1 = _repair_bounds(c1, X[i], lb, ub)
                 else:
                     c1, _ = sbx_crossover(
-                        X[p1_idx], X[p2_idx], lb, ub, rng, eta_c=self.eta_c, prob_c=1.0
+                        X[i], X[p1_idx], lb, ub, rng, eta_c=self.eta_c, prob_c=1.0
                     )
                 c1 = polynomial_mutation(c1, lb, ub, rng, eta_m=self.eta_m)
                 X_children[k] = c1
@@ -1115,20 +1290,20 @@ class MOEAD:
                 pool = rng.permutation(parent_pools[k])
                 n_rep = 0
                 for j in pool:
-                    if n_rep >= self.max_replace:
+                    if n_rep >= eff_max_replace:
                         break
                     cv_j = float(cv[j])
                     replace = False
                     if cv_y <= 0.0 and cv_j > 0.0:
                         replace = True
                     elif cv_y > 0.0 and cv_j > 0.0:
-                        replace = cv_y < cv_j
+                        replace = cv_y < cv_j - 1e-15
                     elif cv_y <= 0.0 and cv_j <= 0.0:
                         norm_y = np.abs(f_y - z_ideal) / scale
                         norm_j = np.abs(F[j] - z_ideal) / scale
                         tch_y = float(np.max(W[j] * norm_y) + 1e-3 * np.sum(norm_y))
                         tch_j = float(np.max(W[j] * norm_j) + 1e-3 * np.sum(norm_j))
-                        replace = tch_y <= tch_j
+                        replace = tch_y < tch_j - 1e-15
                     if replace:
                         X[j] = X_children[k]
                         F[j] = f_y
@@ -1138,13 +1313,9 @@ class MOEAD:
 
             history_evals.append(n_evals)
             if track_hv:
-                X_arch = np.vstack(eval_X_list)
-                F_arch = np.vstack(eval_F_list)
-                G_arch = np.vstack(eval_G_list)
-                cv_arch = compute_cv(G_arch)
-                if np.any(cv_arch <= 0.0):
-                    _, F_pf, _ = _extract_feasible_pareto(X_arch, F_arch, G_arch)
-                    history_hv.append(compute_hypervolume(F_pf, problem.ref_point))
+                F_pf_inc = _update_incremental_pf(F_pf_inc, F_children, G_children)
+                if F_pf_inc is not None:
+                    history_hv.append(compute_hypervolume(F_pf_inc, problem.ref_point))
                 else:
                     history_hv.append(0.0)
             else:

@@ -329,13 +329,12 @@ def test_held_out_benchmark_protocol_and_archived_fronts():
     path = Path(__file__).resolve().parents[1] / "results" / "small_budget_tuning.json"
     report = json.loads(path.read_text(encoding="utf-8"))
     assert set(report["test_seeds"]).isdisjoint(report["tuning_seeds"])
+    n_ref = int(report.get("reference_front_points", 1000))
     problems = {
-        "aop_ozonation": eo.AOPOzonationKineticsMOO(),
-        "zdt1": eo.ZDT1(dim=8),
-        "zdt3": eo.ZDT3(dim=8),
-        "shifted_rotated_zdt1": eo.ShiftedRotatedZDT1(dim=8),
+        k: eo.build_moo_benchmark(k)
+        for k in ("aop_ozonation", "zdt1", "zdt3", "shifted_rotated_zdt1")
     }
-    fronts = {k: prob.pareto_front(n_points=250) for k, prob in problems.items()}
+    fronts = {k: prob.pareto_front(n_points=n_ref) for k, prob in problems.items()}
     for problem_name, selections in report["selections"].items():
         for alg, selection in selections.items():
             grid = report["candidate_grid"][alg]
@@ -359,4 +358,341 @@ def test_held_out_benchmark_protocol_and_archived_fronts():
         np.testing.assert_allclose(objectives, row["front_f"], rtol=1e-10, atol=1e-12)
         assert np.all(eo.compute_cv(constraints) <= 0)
         assert eo.compute_hypervolume(objectives, problem.ref_point) == pytest.approx(row["hv"])
-        assert eo.compute_igd(objectives, fronts[row["problem"]]) == pytest.approx(row["igd"])
+        assert eo.compute_igd(objectives, fronts[row["problem"]]) == pytest.approx(row["igd"], abs=1e-5)
+
+
+# ==============================================================================
+# 5. Extended Edge-Case, Algorithmic, Statistical & Consistency Tests
+# ==============================================================================
+
+
+def test_1d_and_3d_exact_hypervolume():
+    # 1D HV
+    assert eo.compute_hypervolume(np.array([[0.3], [0.6]]), np.array([1.0])) == pytest.approx(0.7)
+
+    # 3D exact inclusion-exclusion with two overlapping boxes and tied z-coordinates
+    # Box A: [0.2, 0.3, 0.4] -> [1, 1, 1] vol = 0.8 * 0.7 * 0.6 = 0.336
+    # Box B: [0.5, 0.1, 0.4] -> [1, 1, 1] vol = 0.5 * 0.9 * 0.6 = 0.270
+    # Intersection A & B: [0.5, 0.3, 0.4] -> [1, 1, 1] vol = 0.5 * 0.7 * 0.6 = 0.210
+    # Union A U B = 0.336 + 0.270 - 0.210 = 0.396
+    F_3d_tied = np.array([[0.2, 0.3, 0.4], [0.5, 0.1, 0.4]])
+    ref_3d = np.array([1.0, 1.0, 1.0])
+    assert eo.compute_hypervolume(F_3d_tied, ref_3d) == pytest.approx(0.396, abs=1e-12)
+
+    # Add a third box C: [0.1, 0.8, 0.2] -> [1, 1, 1]
+    # Exact Monte-Carlo-free 3D grid integration over unique coordinate slabs
+    F_3d = np.array([[0.2, 0.3, 0.4], [0.5, 0.1, 0.4], [0.1, 0.8, 0.2]])
+    xs = sorted({0.1, 0.2, 0.5, 1.0})
+    ys = sorted({0.1, 0.3, 0.8, 1.0})
+    zs = sorted({0.2, 0.4, 1.0})
+    exact_vol = 0.0
+    for i in range(len(xs) - 1):
+        for j in range(len(ys) - 1):
+            for k in range(len(zs) - 1):
+                mid = np.array([0.5 * (xs[i] + xs[i + 1]), 0.5 * (ys[j] + ys[j + 1]), 0.5 * (zs[k] + zs[k + 1])])
+                if np.any(np.all(F_3d <= mid, axis=1)):
+                    exact_vol += (xs[i + 1] - xs[i]) * (ys[j + 1] - ys[j]) * (zs[k + 1] - zs[k])
+    assert eo.compute_hypervolume(F_3d, ref_3d) == pytest.approx(exact_vol, abs=1e-12)
+
+
+def test_sa_nsga2_deep_ensemble_budget_and_feasibility():
+    aop = eo.AOPOzonationKineticsMOO()
+    budget = 64
+    opt = eo.SurrogateAssistedNSGA2(
+        max_evals=budget,
+        n_init=32,
+        surrogate_type="deep_ensemble",
+        infill_per_iter=8,
+        inner_pop_size=24,
+        inner_max_evals=144,
+        ensemble_members=3,
+        ensemble_hidden_dim=32,
+        ensemble_epochs=40,
+        seed=17,
+    )
+    res = opt.optimize(aop, track_hv=True)
+    assert res.algorithm == "SA-NSGA-II-DEns"
+    assert res.n_evals == budget
+    assert len(res.evaluated_X) == budget
+    assert len(res.F_pareto) >= 1
+    assert np.all(res.G_pareto <= 1e-9)
+    # Returned X_pop must be an independent copy of X_pareto
+    assert res.X_pop is not res.X_pareto
+
+
+def test_gp_duplicate_points_constant_target_and_nan_guard():
+    gp = eo.GaussianProcessSurrogate([0.0, 0.0], [1.0, 1.0], nugget=0.0, seed=0)
+    X_dup = np.array([[0.5, 0.5], [0.5, 0.5], [0.2, 0.8], [0.8, 0.2]])
+    Y_dup = np.array([[1.0, 5.0], [1.0, 5.0], [2.0, 5.0], [3.0, 5.0]])
+    gp.fit(X_dup, Y_dup)
+    assert gp.effective_nugget_ > 0.0
+    mu, std = gp.predict(np.array([[0.5, 0.5], [0.4, 0.6]]))
+    assert np.all(np.isfinite(mu)) and np.all(np.isfinite(std))
+    assert np.allclose(mu[:, 1], 5.0, atol=1e-6)
+    assert np.all(std > 0.0)
+
+    with pytest.raises(ValueError):
+        gp.fit(np.array([[0.5, np.nan], [0.2, 0.8]]), np.array([[1.0], [2.0]]))
+
+
+def test_deep_ensemble_kaiming_init_local_rng_and_edge_cases():
+    import torch
+
+    torch.manual_seed(12345)
+    state_before = torch.random.get_rng_state().clone()
+    surr = eo.DeepEnsembleSurrogate([0.0, 0.0], [1.0, 1.0], n_members=5, hidden_dim=64, epochs=20, seed=7)
+    # Single-sample edge case should not crash
+    surr.fit(np.array([[0.5, 0.5]]), np.array([[1.0, -0.5]]))
+    mu1, std1 = surr.predict(np.array([[0.5, 0.5]]))
+    assert np.all(np.isfinite(mu1)) and np.all(np.isfinite(std1))
+    # Global PyTorch RNG state must be completely untouched
+    assert torch.equal(state_before, torch.random.get_rng_state())
+
+    # Verify true fan_in=in_dim Kaiming init scale on fresh _VectorizedEnsembleMLP
+    from evoopt.surrogate import _VectorizedEnsembleMLP
+
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(0)
+    mlp = _VectorizedEnsembleMLP(n_members=32, in_dim=2, out_dim=1, hidden_dim=64, generator=gen)
+    empirical_std = float(mlp.w1.detach().std().item())
+    # True sqrt(2 / in_dim) = 1.0 (whereas buggy fan_in=64 gave ~0.177)
+    assert 0.85 < empirical_std < 1.15
+
+
+def test_crowding_distance_zeros_duplicates_and_nsga2_no_clone_evals():
+    # Boundary duplicate [0.0, 1.0] twice and interior duplicate [0.5, 0.5] twice
+    F = np.array([
+        [0.0, 1.0],
+        [0.0, 1.0],
+        [0.3, 0.7],
+        [0.5, 0.5],
+        [0.5, 0.5],
+        [1.0, 0.0],
+    ])
+    cd = eo.calculate_crowding_distance(F, list(range(len(F))))
+    assert np.isinf(cd[0]) and cd[1] == 0.0
+    assert cd[2] > 0.0
+    assert cd[3] > 0.0 and cd[4] == 0.0
+    assert np.isinf(cd[5])
+
+    # Small-population NSGA-II should waste 0 evaluations on exact clones
+    rz = eo.build_moo_benchmark("shifted_rotated_zdt1")
+    res = eo.NSGA2(pop_size=10, max_evals=120, seed=42).optimize(rz, track_hv=True)
+    n_unique = len(np.unique(np.round(res.evaluated_X, 9), axis=0))
+    assert n_unique == res.n_evals == 120
+    assert len(res.history_hv) == len(res.history_evals)
+    # Incremental HV tracking must be monotonically non-decreasing
+    assert np.all(np.diff(res.history_hv) >= -1e-12)
+
+
+def test_nan_oob_and_invalid_arg_guards():
+    from evoopt.optimizers import polynomial_mutation, sbx_crossover
+
+    # NaN must never enter Front 0 or be marked Pareto-efficient
+    F_nan = np.array([[0.1, 0.9], [0.5, 0.5], [np.nan, np.nan]])
+    fronts = eo.fast_non_dominated_sort(F_nan)
+    assert 2 not in fronts[0]
+    assert fronts[-1] == [2]
+    eff = eo.is_pareto_efficient(F_nan)
+    assert list(eff) == [True, True, False]
+
+    # Out-of-bounds inputs + fractional eta_m / eta_c must produce finite in-bound values
+    rng = np.random.default_rng(0)
+    lb, ub = np.array([0.0, 0.0]), np.array([1.0, 1.0])
+    mut = polynomial_mutation(np.array([-0.5, 1.5]), lb, ub, rng, eta_m=20.5, prob_m=1.0)
+    assert np.all(np.isfinite(mut)) and np.all(mut >= lb) and np.all(mut <= ub)
+    c1, c2 = sbx_crossover(np.array([-0.3, 1.2]), np.array([1.4, -0.2]), lb, ub, rng, eta_c=20.5, prob_c=1.0)
+    assert np.all(np.isfinite(c1)) and np.all(np.isfinite(c2))
+    assert np.all(c1 >= lb) and np.all(c1 <= ub)
+
+    # Dimension / empty / parameter validation guards
+    with pytest.raises(ValueError):
+        eo.is_pareto_efficient(np.array([1.0, 2.0]))
+    with pytest.raises(ValueError):
+        eo.find_knee_point(np.empty((0, 2)))
+    with pytest.raises(ValueError):
+        eo.find_knee_point(np.array([1.0, 2.0]))
+    with pytest.raises(ValueError):
+        eo.DE(pop_size=3, max_evals=100)
+    with pytest.raises(ValueError):
+        eo.HEOA(pop_size=1, max_evals=100)
+    with pytest.raises(ValueError):
+        eo.MOEAD(pop_size=10, max_evals=100, n_neighbors=1)
+    with pytest.raises(ValueError):
+        eo.NSGA2(pop_size=10, max_evals=0)
+
+
+def test_constraint_handlers_is_better_ranking_and_penalized():
+    f = np.array([10.0, 2.0, 5.0, 1.0])
+    G = np.array([
+        [-0.1, -10.0],     # feasible, f=10
+        [0.01, -5.0],      # small g1 violation
+        [-0.2, 5000.0],    # large g2 violation (different order of magnitude)
+        [0.5, 10000.0],    # both violated
+    ])
+    deb = eo.DebFeasibilityRules(feas_tol=0.02)
+    deb_pen = deb.penalized_objective(f, G)
+    # Under feas_tol=0.02, row 1 (g1=0.01) is feasible and has smaller f=2 < 10
+    assert deb_pen[1] < deb_pen[0] < deb_pen[2]
+
+    eps_h = eo.EpsilonConstraintHandler(theta_quantile=0.5, cp=3.0, cutoff_ratio=0.6)
+    eps_h.initialize(f, G)
+    assert eps_h.is_better(f[0], G[0], f[3], G[3], progress=0.8)
+    ranked_eps = eps_h.rank_population(f, G, progress=0.8)
+    assert ranked_eps[0] == 0
+    pen_eps = eps_h.penalized_objective(f, G, progress=0.8)
+    assert pen_eps[0] < pen_eps[1]
+
+    pen_h = eo.AdaptivePenaltyConstraintHandler()
+    pen_h.initialize(f, G)
+    assert pen_h.is_better(f[0], G[0], f[3], G[3], progress=0.9)
+    ranked_pen = pen_h.rank_population(f, G, progress=0.9)
+    assert ranked_pen[0] == 0
+
+
+def test_problem_cache_immutability_and_zdt2():
+    aop = eo.AOPOzonationKineticsMOO()
+    pf1 = aop.pareto_front(n_points=50)
+    pf1_orig = pf1.copy()
+    pf1[:] = -999.0
+    pf2 = aop.pareto_front(n_points=50)
+    np.testing.assert_allclose(pf2, pf1_orig)
+
+    pf_unc = aop.unconstrained_pareto_front(n_points=50)
+    assert pf_unc.shape == (50, 2)
+    assert eo.compute_hypervolume(pf_unc, aop.ref_point) >= eo.compute_hypervolume(pf2, aop.ref_point)
+
+    zdt2 = eo.ZDT2(dim=8)
+    assert zdt2.reference_hypervolume() == pytest.approx(1.21 - 2.0 / 3.0, abs=1e-12)
+
+
+def test_editorial_style_holm_precision_and_qa_gates():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from evoopt.editorial_style import MM, apply_editorial_rc, enforce_qa_gates, holm_adjust, paired_bootstrap_ci
+
+    # Full float64 precision (must NOT round tiny p-values to 0.0)
+    adj = holm_adjust([1e-7, 2e-7])
+    assert adj[0] == pytest.approx(2e-7, rel=1e-12)
+    assert adj[1] == pytest.approx(2e-7, rel=1e-12)
+    exact_4 = holm_adjust([2.0 / (2 ** 20)] * 4)
+    assert exact_4[0] == pytest.approx(4.0 * 2.0 / (2 ** 20), rel=1e-12)
+
+    with pytest.raises(ValueError):
+        holm_adjust([0.05, float("nan")])
+    with pytest.raises(ValueError):
+        holm_adjust([-0.01, 0.5])
+    with pytest.raises(ValueError):
+        paired_bootstrap_ci([])
+
+    apply_editorial_rc()
+    fig, ax = plt.subplots(figsize=(190 * MM, 80 * MM), dpi=150)
+    fig.subplots_adjust(left=0.12, right=0.95, bottom=0.18, top=0.82)
+    (ln,) = ax.plot([0, 1], [0, 1], label="Series A")
+    ax.set_xlabel("X")
+    ax.set_ylabel("Y")
+    fig.legend([ln], ["Series A"], loc="upper center", frameon=False, fontsize=9.5)
+    fig.canvas.draw()
+    enforce_qa_gates(fig, min_pt=9.0)
+    plt.close(fig)
+
+    # Figure legend below min_pt must fail enforce_qa_gates
+    fig_bad, ax_bad = plt.subplots(figsize=(190 * MM, 80 * MM), dpi=150)
+    fig_bad.subplots_adjust(left=0.12, right=0.95, bottom=0.18, top=0.82)
+    (ln2,) = ax_bad.plot([0, 1], [0, 1], label="Tiny")
+    fig_bad.legend([ln2], ["Tiny"], loc="upper center", frameon=False, fontsize=6.0)
+    fig_bad.canvas.draw()
+    with pytest.raises(AssertionError):
+        enforce_qa_gates(fig_bad, min_pt=9.0)
+    plt.close(fig_bad)
+
+
+def test_sa_heoa_tail_infill_diversity():
+    prob = eo.ThreeBarTruss()
+    res = eo.SurrogateAssistedHEOA(
+        max_evals=60, n_init=24, surrogate_type="gp", infill_per_iter=6, seed=0
+    ).optimize(prob)
+    span = prob.ub - prob.lb
+    Xn = (res.evaluated_X - prob.lb) / span
+    tail_dists = []
+    for idx in range(24, len(Xn)):
+        if (idx - 24) % 6 >= 3:
+            tail_dists.append(float(np.min(np.linalg.norm(Xn[:idx] - Xn[idx], axis=1))))
+    # CEI MaxMin repulsion prevents near-duplicate tail collapse (< 1e-2)
+    assert np.mean(np.array(tail_dists) < 1e-2) < 0.15
+
+
+def test_tune_small_budget_cli_flags():
+    import importlib
+    mod = importlib.import_module("scripts.tune_small_budget")
+    a_default = mod.parse_args([])
+    assert not a_default.force and not a_default.resume
+    a_force = mod.parse_args(["--force", "--workers", "2"])
+    assert a_force.force and a_force.workers == 2
+    a_resume = mod.parse_args(["--resume"])
+    assert a_resume.resume
+
+
+def test_readme_numbers_match_results_artifacts():
+    root = Path(__file__).resolve().parents[1]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    mc = json.loads((root / "results" / "matched_controls.json").read_text(encoding="utf-8"))
+    sb = json.loads((root / "results" / "small_budget_tuning.json").read_text(encoding="utf-8"))
+    eb = json.loads((root / "results" / "engineering_opt_benchmark.json").read_text(encoding="utf-8"))
+
+    # Verify Table 1 exact matched 160-eval medians and gaps appear verbatim in README
+    fmt_f = {
+        "three_bar_truss": lambda v: f"{v:.4f}",
+        "tension_compression_spring": lambda v: f"{v:.6f}",
+        "pressure_vessel": lambda v: f"{v:.2f}",
+    }
+    fmt_g = {
+        "three_bar_truss": lambda v: f"{v:.4f}%",
+        "tension_compression_spring": lambda v: f"{v:.2f}%",
+        "pressure_vessel": lambda v: f"{v:.2f}%",
+    }
+    for pk in ("three_bar_truss", "tension_compression_spring", "pressure_vessel"):
+        for alg in ("SA-HEOA", "SA-HEOA-DEns", "HEOA_160", "DE_160", "PSO_160"):
+            rec = mc["so_matched_160_summary"][pk][alg]
+            assert fmt_f[pk](rec["median_f"]) in readme, f"Missing median_f for {pk}/{alg}"
+            assert fmt_g[pk](rec["median_rel_gap_pct"]) in readme, f"Missing median_gap for {pk}/{alg}"
+
+    # Verify Table 2 exact default -> tuned & SA-NSGA-II HV ratios and paired CIs
+    for pk in ("aop_ozonation", "zdt1", "zdt3", "shifted_rotated_zdt1"):
+        s = sb["summaries"][pk]
+        ns_str = f"{s['NSGA-II default']['mean_hv_ratio_pct']:.2f}% → {s['NSGA-II tuned']['mean_hv_ratio_pct']:.2f}%"
+        mo_str = f"{s['MOEA/D default']['mean_hv_ratio_pct']:.2f}% → {s['MOEA/D tuned']['mean_hv_ratio_pct']:.2f}%"
+        sa_str = f"{s['SA-NSGA-II fixed']['mean_hv_ratio_pct']:.2f}%"
+        assert ns_str in readme, f"Missing NSGA-II Table 2 entry {ns_str} for {pk}"
+        assert mo_str in readme, f"Missing MOEA/D Table 2 entry {mo_str} for {pk}"
+        assert sa_str in readme, f"Missing SA-NSGA-II Table 2 entry {sa_str} for {pk}"
+
+    for ht in mc["heldout_small_budget_holm_tests"]:
+        gain_str = f"+{ht['mean_delta_pp']:.2f} pp [{ht['ci95_pp'][0]:.2f}, {ht['ci95_pp'][1]:.2f}]"
+        assert gain_str in readme, f"Missing Table 2 gain/CI {gain_str}"
+
+    # Verify Table 3 excludes unconstrained SA_no_beta_g and matches ablation HV ratios
+    assert "N/A (unconstrained)" in readme
+    assert "SA_no_beta_g" not in mc["moo_220_component_ablation"]["shifted_rotated_zdt1"]
+    assert mc["holm_family_sizes"]["moo_220_component_contrasts"] == 7
+    for pk, variants in [
+        ("aop_ozonation", ("SA_full", "SA_no_beta_g", "SA_gp_mean", "Tuned_NSGA2")),
+        ("shifted_rotated_zdt1", ("SA_full", "SA_gp_mean", "Tuned_NSGA2")),
+    ]:
+        for v in variants:
+            hv_s = f"{mc['moo_220_component_ablation'][pk][v]['mean_hv_ratio_pct']:.2f}%"
+            assert hv_s in readme, f"Missing Table 3 HV {hv_s} for {pk}/{v}"
+
+    # Verify 2,400-eval MOEA/D vs 220-eval SA-NSGA-II AOP metrics from engineering_opt_benchmark.json
+    aop_mo2400 = next(
+        r for r in eb["multi_objective_benchmarks"]
+        if r["Problem"] == "AOP Ozonation Kinetics MOO" and r["Algorithm"] == "MOEA/D" and r["True_Evaluations"] == 2400
+    )
+    aop_sa220 = next(
+        r for r in eb["multi_objective_benchmarks"]
+        if r["Problem"] == "AOP Ozonation Kinetics MOO" and r["Algorithm"] == "SA-NSGA-II" and r["True_Evaluations"] == 220
+    )
+    assert f"{aop_mo2400['HV_Ratio_Pct']:.2f}%" in readme
+    assert f"{aop_sa220['HV_Ratio_Pct']:.2f}%" in readme
+

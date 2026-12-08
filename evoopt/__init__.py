@@ -3,11 +3,6 @@ EvoOpt-Surrogate-Bench: Constrained Engineering Optimization & Surrogate-Assiste
 Evolutionary Algorithms (SAEA) Framework.
 """
 
-import platform
-
-if hasattr(platform, "_wmi"):
-    platform._wmi = None
-
 from evoopt.problems import (
     BenchmarkProblem,
     MultiObjectiveProblem,
@@ -23,6 +18,8 @@ from evoopt.problems import (
     ShiftedRotatedZDT1,
     OSY,
     get_problem,
+    build_moo_benchmark,
+    reference_front_and_hv,
 )
 from evoopt.constraints import (
     compute_cv,
@@ -79,6 +76,8 @@ __all__ = [
     "ShiftedRotatedZDT1",
     "OSY",
     "get_problem",
+    "build_moo_benchmark",
+    "reference_front_and_hv",
     "compute_cv",
     "ConstraintHandler",
     "DebFeasibilityRules",

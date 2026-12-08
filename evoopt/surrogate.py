@@ -17,16 +17,13 @@ Implements:
 
 from __future__ import annotations
 
-import platform
-import warnings
+import math
 from typing import List, Literal, Optional, Tuple
 
-if hasattr(platform, "_wmi"):
-    platform._wmi = None
-
 import numpy as np
-from scipy.linalg import cho_solve, cholesky, solve_triangular
+from scipy.linalg import cholesky, solve_triangular
 from scipy.optimize import minimize
+from scipy.spatial.distance import cdist
 from scipy.special import ndtr
 from scipy.stats import qmc
 import torch
@@ -173,6 +170,7 @@ class GaussianProcessSurrogate:
 
         self.X_train_: np.ndarray = np.empty((0, len(self.lb)))
         self.length_scales_: np.ndarray = np.ones(len(self.lb))
+        self.effective_nugget_: float = float(nugget)
         self.L_: np.ndarray = np.eye(1)
         self.alpha_: np.ndarray = np.zeros((1, 1))
         self.sigma2_proc_: np.ndarray = np.ones(1)
@@ -192,14 +190,24 @@ class GaussianProcessSurrogate:
 
     def fit(self, X: np.ndarray, Y: np.ndarray) -> "GaussianProcessSurrogate":
         X_scaled = self._scale_X(X)
+        if X_scaled.ndim == 1:
+            X_scaled = X_scaled[np.newaxis, :]
         Y_arr = np.asarray(Y, dtype=np.float64)
         if Y_arr.ndim == 1:
             Y_arr = Y_arr[:, np.newaxis]
+        if X_scaled.shape[0] == 0 or Y_arr.shape[0] != X_scaled.shape[0]:
+            raise ValueError(
+                f"Mismatched or empty training data: X{X_scaled.shape}, Y{Y_arr.shape}."
+            )
+        if not (np.all(np.isfinite(X_scaled)) and np.all(np.isfinite(Y_arr))):
+            raise ValueError("GaussianProcessSurrogate.fit received non-finite values in X or Y.")
 
         q_low = np.percentile(Y_arr, 2, axis=0)
         q_high = np.percentile(Y_arr, 98, axis=0)
-        iqr = np.maximum(q_high - q_low, 1e-6)
-        Y_clipped = np.clip(Y_arr, q_low - 10.0 * iqr, q_high + 10.0 * iqr)
+        robust_span_96 = np.maximum(q_high - q_low, 1e-6)
+        Y_clipped = np.clip(
+            Y_arr, q_low - 10.0 * robust_span_96, q_high + 10.0 * robust_span_96
+        )
 
         self.y_mean = np.mean(Y_clipped, axis=0)
         raw_std = np.std(Y_clipped, axis=0)
@@ -213,10 +221,12 @@ class GaussianProcessSurrogate:
         if active_Y.shape[1] == 0:
             active_Y = np.zeros((n_samples, 1), dtype=np.float64)
 
+        eval_nugget = max(self.nugget, 1e-8)
+
         def _neg_concentrated_ll(log_ls: np.ndarray) -> float:
             ls = np.exp(log_ls)
             R = self._matern52_cov(X_scaled, X_scaled, ls)
-            R[np.diag_indices_from(R)] += self.nugget
+            R[np.diag_indices_from(R)] += eval_nugget
             try:
                 L = cholesky(R, lower=True, check_finite=False)
             except np.linalg.LinAlgError:
@@ -249,13 +259,38 @@ class GaussianProcessSurrogate:
                 best_nll = float(res.fun)
 
         self.length_scales_ = np.exp(best_log_ls)
-        R_opt = self._matern52_cov(X_scaled, X_scaled, self.length_scales_)
-        R_opt[np.diag_indices_from(R_opt)] += self.nugget
-        self.L_ = cholesky(R_opt, lower=True, check_finite=False)
-        V_all = solve_triangular(self.L_, Y_norm, lower=True, check_finite=False)
+        R_base = self._matern52_cov(X_scaled, X_scaled, self.length_scales_)
+        if not np.all(np.isfinite(R_base)):
+            self.length_scales_ = np.ones(dim, dtype=np.float64)
+            R_base = self._matern52_cov(X_scaled, X_scaled, self.length_scales_)
+
+        jitter_schedule = [self.nugget] + [
+            j for j in (1e-8, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1) if j > self.nugget
+        ]
+        L_opt: Optional[np.ndarray] = None
+        used_jitter = self.nugget
+        for jit in jitter_schedule:
+            R_try = R_base.copy()
+            R_try[np.diag_indices_from(R_try)] += jit
+            try:
+                L_try = cholesky(R_try, lower=True, check_finite=True)
+                if np.all(np.isfinite(L_try)):
+                    L_opt = L_try
+                    used_jitter = jit
+                    break
+            except (np.linalg.LinAlgError, ValueError):
+                continue
+        if L_opt is None:
+            raise np.linalg.LinAlgError(
+                "GaussianProcessSurrogate.fit failed Cholesky factorization even after adaptive jitter escalation."
+            )
+
+        self.effective_nugget_ = float(used_jitter)
+        self.L_ = L_opt
+        V_all = solve_triangular(self.L_, Y_norm, lower=True, check_finite=True)
         self.sigma2_proc_ = np.maximum(np.mean(V_all * V_all, axis=0), 1e-9)
         self.alpha_ = solve_triangular(
-            self.L_.T, V_all, lower=False, check_finite=False
+            self.L_.T, V_all, lower=False, check_finite=True
         )
         return self
 
@@ -286,9 +321,13 @@ class _VectorizedEnsembleMLP(nn.Module):
         in_dim: int,
         out_dim: int,
         hidden_dim: int = 64,
+        generator: Optional[torch.Generator] = None,
     ) -> None:
         super().__init__()
         self.n_members = n_members
+        self.in_dim = in_dim
+        self.hidden_dim = hidden_dim
+        self.out_dim = out_dim
         self.w1 = nn.Parameter(torch.empty(n_members, in_dim, hidden_dim))
         self.b1 = nn.Parameter(torch.zeros(n_members, 1, hidden_dim))
         self.w2 = nn.Parameter(torch.empty(n_members, hidden_dim, hidden_dim))
@@ -296,13 +335,20 @@ class _VectorizedEnsembleMLP(nn.Module):
         self.w3 = nn.Parameter(torch.empty(n_members, hidden_dim, out_dim))
         self.b3 = nn.Parameter(torch.zeros(n_members, 1, out_dim))
         self.act = nn.SiLU()
-        self.reset_parameters()
+        self.reset_parameters(generator=generator)
 
-    def reset_parameters(self) -> None:
-        for m in range(self.n_members):
-            nn.init.kaiming_normal_(self.w1.data[m], nonlinearity="relu")
-            nn.init.kaiming_normal_(self.w2.data[m], nonlinearity="relu")
-            nn.init.xavier_normal_(self.w3.data[m], gain=0.5)
+    def reset_parameters(self, generator: Optional[torch.Generator] = None) -> None:
+        """Initialize batched (in_features, out_features) weights using true fan_in."""
+        std1 = math.sqrt(2.0 / self.in_dim)
+        std2 = math.sqrt(2.0 / self.hidden_dim)
+        std3 = 0.5 * math.sqrt(2.0 / (self.hidden_dim + self.out_dim))
+        with torch.no_grad():
+            self.w1.normal_(0.0, std1, generator=generator)
+            self.w2.normal_(0.0, std2, generator=generator)
+            self.w3.normal_(0.0, std3, generator=generator)
+            self.b1.zero_()
+            self.b2.zero_()
+            self.b3.zero_()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 1 and self.n_members > 1:
@@ -345,18 +391,29 @@ class DeepEnsembleSurrogate:
         return 2.0 * (np.asarray(X, dtype=np.float64) - self.lb) / self.span - 1.0
 
     def fit(self, X: np.ndarray, Y: np.ndarray) -> "DeepEnsembleSurrogate":
-        torch.manual_seed(self.seed)
         rng = np.random.default_rng(self.seed)
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(self.seed)
 
         X_scaled = self._scale_X(X)
+        if X_scaled.ndim == 1:
+            X_scaled = X_scaled[np.newaxis, :]
         Y_arr = np.asarray(Y, dtype=np.float64)
         if Y_arr.ndim == 1:
             Y_arr = Y_arr[:, np.newaxis]
+        if X_scaled.shape[0] == 0 or Y_arr.shape[0] != X_scaled.shape[0]:
+            raise ValueError(
+                f"Mismatched or empty training data: X{X_scaled.shape}, Y{Y_arr.shape}."
+            )
+        if not (np.all(np.isfinite(X_scaled)) and np.all(np.isfinite(Y_arr))):
+            raise ValueError("DeepEnsembleSurrogate.fit received non-finite values in X or Y.")
 
         q_low = np.percentile(Y_arr, 2, axis=0)
         q_high = np.percentile(Y_arr, 98, axis=0)
-        iqr = np.maximum(q_high - q_low, 1e-6)
-        Y_clipped = np.clip(Y_arr, q_low - 10.0 * iqr, q_high + 10.0 * iqr)
+        robust_span_96 = np.maximum(q_high - q_low, 1e-6)
+        Y_clipped = np.clip(
+            Y_arr, q_low - 10.0 * robust_span_96, q_high + 10.0 * robust_span_96
+        )
 
         self.y_mean = np.mean(Y_clipped, axis=0)
         raw_std = np.std(Y_clipped, axis=0)
@@ -371,10 +428,14 @@ class DeepEnsembleSurrogate:
             in_dim=in_dim,
             out_dim=out_dim,
             hidden_dim=self.hidden_dim,
+            generator=gen,
         ).to(self.device)
         self.net.train()
 
-        boot_weights = rng.dirichlet(np.ones(n_samples), size=self.n_members) * n_samples
+        if n_samples == 1:
+            boot_weights = np.ones((self.n_members, 1), dtype=np.float64)
+        else:
+            boot_weights = rng.dirichlet(np.ones(n_samples), size=self.n_members) * n_samples
         w_t = torch.tensor(
             boot_weights[:, :, np.newaxis], dtype=torch.float32, device=self.device
         )
@@ -516,6 +577,10 @@ class SurrogateAssistedHEOA:
         infill_per_iter: int = 4,
         inner_pop_size: int = 32,
         inner_max_evals: int = 384,
+        ensemble_members: int = 5,
+        ensemble_hidden_dim: int = 64,
+        ensemble_epochs: int = 120,
+        ensemble_lr: float = 8e-3,
         seed: Optional[int] = None,
     ) -> None:
         self.max_evals = int(max_evals)
@@ -524,13 +589,25 @@ class SurrogateAssistedHEOA:
         self.infill_per_iter = int(max(1, infill_per_iter))
         self.inner_pop_size = int(inner_pop_size)
         self.inner_max_evals = int(inner_max_evals)
+        self.ensemble_members = int(ensemble_members)
+        self.ensemble_hidden_dim = int(ensemble_hidden_dim)
+        self.ensemble_epochs = int(ensemble_epochs)
+        self.ensemble_lr = float(ensemble_lr)
         self.seed = seed
 
     def _build_surrogate(self, lb: np.ndarray, ub: np.ndarray, seed: int):
         if self.surrogate_type == "gp":
             return GaussianProcessSurrogate(lb, ub, n_restarts=0, seed=seed)
         if self.surrogate_type == "deep_ensemble":
-            return DeepEnsembleSurrogate(lb, ub, n_members=5, hidden_dim=48, epochs=65, lr=1e-2, seed=seed)
+            return DeepEnsembleSurrogate(
+                lb,
+                ub,
+                n_members=self.ensemble_members,
+                hidden_dim=self.ensemble_hidden_dim,
+                epochs=self.ensemble_epochs,
+                lr=self.ensemble_lr,
+                seed=seed,
+            )
         raise ValueError(f"Unknown surrogate_type: {self.surrogate_type}")
 
     @staticmethod
@@ -613,10 +690,15 @@ class SurrogateAssistedHEOA:
                     (X_arch - x_inc) / np.maximum(span, 1e-12), axis=1
                 )
                 loc_idx = np.argsort(norm_dists)[:k_loc]
+                X_loc = X_arch[loc_idx]
+                Y_loc = Y_arch[loc_idx]
+                # Normalize local surrogate over union of trust-region box and actual local training bbox
+                loc_lb = np.minimum(tr_lb, np.min(X_loc, axis=0))
+                loc_ub = np.maximum(tr_ub, np.max(X_loc, axis=0))
                 local_surr = self._build_surrogate(
-                    tr_lb, tr_ub, seed=base_seed + step * 19
+                    loc_lb, loc_ub, seed=base_seed + step * 19
                 )
-                local_surr.fit(X_arch[loc_idx], Y_arch[loc_idx])
+                local_surr.fit(X_loc, Y_loc)
 
                 tr_prob = _TrustRegionSurrogateProblem(
                     tr_lb,
@@ -670,19 +752,54 @@ class SurrogateAssistedHEOA:
                     c3 = self._ensure_novel(x_pol, X_so_far, lb, ub, rng, min_dist=1e-6)
                     cand_list.append(c3)
 
-                # Fill any remaining slot in batch from diverse high-CEI archive of inner HEOA
-                while len(cand_list) < k_batch:
-                    X_so_far = np.vstack([X_arch] + cand_list)
-                    idx_pick = int(rng.integers(0, min(10, len(acq_res.evaluated_X))))
-                    cx = self._ensure_novel(
-                        acq_res.evaluated_X[-1 - idx_pick],
-                        X_so_far,
-                        lb,
-                        ub,
-                        rng,
-                        min_dist=1e-4,
-                    )
-                    cand_list.append(cx)
+                # Fill remaining batch slots by sorting inner HEOA archive by CEI (lowest score = highest CEI)
+                # and sampling strictly without replacement under MaxMin / distance-repulsion guard.
+                if len(cand_list) < k_batch:
+                    safe_span = np.maximum(span, 1e-12)
+                    eval_X_acq = acq_res.evaluated_X
+                    eval_f_acq = acq_res.evaluated_f
+                    finite_mask = np.isfinite(eval_f_acq)
+                    if np.any(finite_mask):
+                        valid_indices = np.where(finite_mask)[0]
+                        order_cei = valid_indices[np.argsort(eval_f_acq[valid_indices])]
+                    else:
+                        order_cei = np.arange(len(eval_X_acq))
+                    used_pool_idx: set[int] = set()
+                    pool_X_norm = (eval_X_acq[order_cei] - lb) / safe_span
+
+                    while len(cand_list) < k_batch:
+                        X_so_far = np.vstack([X_arch] + cand_list)
+                        X_so_far_norm = (X_so_far - lb) / safe_span
+                        min_d_pool = np.min(cdist(pool_X_norm, X_so_far_norm), axis=1)
+                        chosen_x: Optional[np.ndarray] = None
+                        for min_rep in (0.08, 0.05, 0.025, 0.01):
+                            for rank_pos, orig_idx in enumerate(order_cei):
+                                if orig_idx in used_pool_idx:
+                                    continue
+                                if min_d_pool[rank_pos] >= min_rep:
+                                    used_pool_idx.add(int(orig_idx))
+                                    chosen_x = eval_X_acq[orig_idx]
+                                    break
+                            if chosen_x is not None:
+                                break
+
+                        if chosen_x is None:
+                            # Inner HEOA collapsed tightly; draw diverse space-filling candidates and rank by CEI
+                            X_rand = rng.uniform(lb, ub, size=(64, dim))
+                            f_rand, _ = acq_prob.evaluate(X_rand)
+                            X_rand_norm = (X_rand - lb) / safe_span
+                            d_rand = np.min(cdist(X_rand_norm, X_so_far_norm), axis=1)
+                            far_mask = (d_rand >= 0.05) & np.isfinite(f_rand)
+                            if np.any(far_mask):
+                                far_idx = np.where(far_mask)[0]
+                                chosen_x = X_rand[far_idx[int(np.argmin(f_rand[far_idx]))]]
+                            else:
+                                chosen_x = X_rand[int(np.argmax(d_rand))]
+
+                        cx = self._ensure_novel(
+                            chosen_x, X_so_far, lb, ub, rng, min_dist=1e-3
+                        )
+                        cand_list.append(cx)
 
             X_new = np.asarray(cand_list[:k_batch], dtype=np.float64)
             f_new, G_new = problem.evaluate(X_new)
@@ -777,6 +894,10 @@ class SurrogateAssistedNSGA2:
         inner_max_evals: int = 896,
         kappa_scale: float = 1.0,
         beta_g_scale: float = 1.0,
+        ensemble_members: int = 5,
+        ensemble_hidden_dim: int = 64,
+        ensemble_epochs: int = 120,
+        ensemble_lr: float = 8e-3,
         seed: Optional[int] = None,
     ) -> None:
         self.max_evals = int(max_evals)
@@ -787,13 +908,25 @@ class SurrogateAssistedNSGA2:
         self.inner_max_evals = int(inner_max_evals)
         self.kappa_scale = float(kappa_scale)
         self.beta_g_scale = float(beta_g_scale)
+        self.ensemble_members = int(ensemble_members)
+        self.ensemble_hidden_dim = int(ensemble_hidden_dim)
+        self.ensemble_epochs = int(ensemble_epochs)
+        self.ensemble_lr = float(ensemble_lr)
         self.seed = seed
 
     def _build_surrogate(self, lb: np.ndarray, ub: np.ndarray, seed: int):
         if self.surrogate_type == "gp":
             return GaussianProcessSurrogate(lb, ub, n_restarts=0, seed=seed)
         if self.surrogate_type == "deep_ensemble":
-            return DeepEnsembleSurrogate(lb, ub, n_members=5, hidden_dim=48, epochs=65, lr=1e-2, seed=seed)
+            return DeepEnsembleSurrogate(
+                lb,
+                ub,
+                n_members=self.ensemble_members,
+                hidden_dim=self.ensemble_hidden_dim,
+                epochs=self.ensemble_epochs,
+                lr=self.ensemble_lr,
+                seed=seed,
+            )
         raise ValueError(f"Unknown surrogate_type: {self.surrogate_type}")
 
     @staticmethod
@@ -811,22 +944,54 @@ class SurrogateAssistedNSGA2:
         X_cand_norm = (X_cand - lb) / span_x
         X_arch_norm = (X_arch - lb) / span_x
 
-        dist_to_arch = np.min(
-            np.linalg.norm(
-                X_cand_norm[:, np.newaxis, :] - X_arch_norm[np.newaxis, :, :], axis=-1
-            ),
-            axis=1,
-        )
-        valid_idx = np.where(dist_to_arch > 1e-4)[0]
-        if len(valid_idx) == 0:
-            jitter = rng.normal(0.0, 0.02, size=(k_select, len(lb))) * span_x
-            base = X_cand[rng.integers(0, len(X_cand), size=k_select)]
-            return np.clip(base + jitter, lb, ub)
+        dist_to_arch = np.min(cdist(X_cand_norm, X_arch_norm), axis=1)
+        # Filter candidates novel w.r.t. both archive and each other
+        novel_indices: List[int] = []
+        kept_norm: List[np.ndarray] = []
+        for idx in range(len(X_cand)):
+            if dist_to_arch[idx] <= 1e-4:
+                continue
+            xn = X_cand_norm[idx]
+            if kept_norm:
+                min_self_d = min(float(np.linalg.norm(xn - prev)) for prev in kept_norm)
+                if min_self_d <= 1e-4:
+                    continue
+            novel_indices.append(idx)
+            kept_norm.append(xn)
 
-        Xc = X_cand[valid_idx]
-        Fc = F_cand[valid_idx]
+        if len(novel_indices) == 0:
+            X_pad: List[np.ndarray] = []
+            X_ref_norm = X_arch_norm
+            for _ in range(k_select):
+                base = X_cand[int(rng.integers(0, len(X_cand)))]
+                for _attempt in range(8):
+                    cand = np.clip(base + rng.normal(0.0, 0.02, size=len(lb)) * span_x, lb, ub)
+                    cn = (cand - lb) / span_x
+                    if float(np.min(np.linalg.norm(X_ref_norm - cn, axis=1))) > 1e-4:
+                        break
+                X_pad.append(cand)
+                X_ref_norm = np.vstack([X_ref_norm, (cand - lb) / span_x])
+            return np.asarray(X_pad, dtype=np.float64)
+
+        Xc = X_cand[novel_indices]
+        Fc = F_cand[novel_indices]
         if len(Xc) <= k_select:
-            return Xc
+            if len(Xc) == k_select:
+                return Xc.copy()
+            # Pad shortfall up to exact k_select with novel perturbations
+            X_out = [row.copy() for row in Xc]
+            X_ref_norm = np.vstack([X_arch_norm, (Xc - lb) / span_x])
+            while len(X_out) < k_select:
+                base = Xc[int(rng.integers(0, len(Xc)))]
+                cand = base.copy()
+                for _attempt in range(8):
+                    cand = np.clip(base + rng.normal(0.0, 0.02, size=len(lb)) * span_x, lb, ub)
+                    cn = (cand - lb) / span_x
+                    if float(np.min(np.linalg.norm(X_ref_norm - cn, axis=1))) > 1e-4:
+                        break
+                X_out.append(cand)
+                X_ref_norm = np.vstack([X_ref_norm, (cand - lb) / span_x])
+            return np.asarray(X_out, dtype=np.float64)
 
         f_min = np.min(Fc, axis=0)
         f_max = np.max(Fc, axis=0)
@@ -899,7 +1064,8 @@ class SurrogateAssistedNSGA2:
             surrogate.fit(X_arch, Y_arch)
 
             kappa = self.kappa_scale * (1.2 * ((1.0 - progress) ** 1.2) + 0.10)
-            beta_g = self.beta_g_scale * (-0.15 * (1.0 - progress) + 0.05 * progress)
+            # Non-negative uncertainty-inflated constraint margin: conservative early, tighter late
+            beta_g = max(0.0, self.beta_g_scale) * (0.40 * (1.0 - progress) + 0.10 * progress)
 
             surr_prob = _SurrogateMOOProblem(
                 problem, surrogate, kappa=kappa, beta_g=beta_g
@@ -929,12 +1095,15 @@ class SurrogateAssistedNSGA2:
                 _, F_feas_cur, _ = _extract_feasible_pareto(X_arch, F_arch, G_arch)
 
             if len(surr_res.X_pareto) >= k_batch:
-                X_pool, F_pool = surr_res.X_pareto, surr_res.F_pareto
+                X_pool = surr_res.X_pareto
             else:
-                X_pool, F_pool = surr_res.X_pop, surr_res.F_pop
+                X_pool = surr_res.X_pop
+            # Evaluate candidates on posterior-mean objective scale so repulsion matches observed archive scale
+            mu_pool, _ = surrogate.predict(X_pool)
+            F_pool_mu = mu_pool[:, : problem.n_obj]
 
             X_new = self._select_diverse_infill(
-                X_pool, F_pool, X_arch, F_feas_cur, lb, ub, k_batch, rng
+                X_pool, F_pool_mu, X_arch, F_feas_cur, lb, ub, k_batch, rng
             )
             F_new, G_new = problem.evaluate(X_new)
             n_evals += len(X_new)
@@ -962,9 +1131,9 @@ class SurrogateAssistedNSGA2:
             X_pareto=X_pf,
             F_pareto=F_pf,
             G_pareto=G_pf,
-            X_pop=X_pf,
-            F_pop=F_pf,
-            G_pop=G_pf,
+            X_pop=X_pf.copy(),
+            F_pop=F_pf.copy(),
+            G_pop=G_pf.copy(),
             n_evals=n_evals,
             history_evals=np.asarray(history_evals, dtype=np.int64),
             history_hv=np.asarray(history_hv, dtype=np.float64),
